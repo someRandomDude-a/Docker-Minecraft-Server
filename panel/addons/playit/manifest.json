@@ -1,0 +1,8 @@
+{
+  "id": "playit",
+  "name": "Playit.gg Tunnels",
+  "version": "2.0.0",
+  "description": "Optional tunnel addon for public Minecraft addresses without port forwarding. Supports multiple accounts, read-only conversion, and paired agent containers.",
+  "optional": true,
+  "clientScript": "client.js"
+}

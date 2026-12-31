@@ -12,9 +12,9 @@ services:
       # different proxy).
       DOCKER_HOST: ${PANEL_DOCKER_HOST:-tcp://docker-socket-proxy:2375}
     ports:
-      - "8080:8080"
-      - "25565:25565/tcp"
-      - "25565:25565/udp"
+      - "${PANEL_HOST_PORT:-8080}:8080"
+      - "${MINECRAFT_HOST_PORT:-25565}:25565/tcp"
+      - "${MINECRAFT_HOST_PORT:-25565}:25565/udp"
     volumes:
       - ./Server:/Server
     networks:
@@ -54,13 +54,13 @@ services:
       # Required by the panel (see README permission table).
       CONTAINERS: 1
       IMAGES: 1
+      NETWORKS: 1
       POST: 1
       PING: 1
       VERSION: 1
       # Explicitly deny everything else (most are off by default).
       EVENTS: 0
       EXEC: 0
-      NETWORKS: 0
       VOLUMES: 0
       BUILD: 0
       AUTH: 0

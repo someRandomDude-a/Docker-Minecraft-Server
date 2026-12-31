@@ -9,8 +9,13 @@ RUN apt-get update \
 # Copy the Node.js runtime for the zero-dependency web management panel.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
+# Optional addon build flag. Set --build-arg INSTALL_PLAYIT=false for a core
+# image without the Playit.gg tunnel addon (direct port forwarding only).
+ARG INSTALL_PLAYIT=true
+
 # Web management panel (no npm install needed).
 COPY panel /panel
+RUN if [ "$INSTALL_PLAYIT" != "true" ]; then rm -rf /panel/addons/playit; fi
 
 COPY start.sh /start.sh
 RUN chmod +x /start.sh

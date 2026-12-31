@@ -6,11 +6,17 @@ const path = require('path');
 const crypto = require('crypto');
 const { ensureDir, readJson, writeJson, atomicWrite, safeEqual, httpError } = require('./util');
 
-const COOKIE_NAME = 'mcpanel_session';
+const COOKIE_PREFIX = 'mcpanel_sess_';
+const LEGACY_COOKIE_NAME = 'mcpanel_session';
 const SCRYPT = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_BLOCK_MS = 15 * 60 * 1000;
 const MAX_FAILURES = 5;
+
+function deriveCookieName(instanceId) {
+  const hash = crypto.createHash('sha256').update(String(instanceId || 'default')).digest('hex').slice(0, 12);
+  return `${COOKIE_PREFIX}${hash}`;
+}
 
 function parseCookies(header) {
   const out = {};
@@ -50,6 +56,8 @@ class Auth {
     this.loginAttempts = new Map();
     this.generatedPassword = null;
     this.envPassword = config.password || null;
+    // Instance-scoped cookie name prevents collisions across multiple panels on localhost:<port>.
+    this.cookieName = config.cookieName || deriveCookieName(config.instanceId || this.dataDir);
   }
 
   async init() {
@@ -143,7 +151,7 @@ class Auth {
 
   cookieHeader(req, token, maxAgeSec) {
     const parts = [
-      `${COOKIE_NAME}=${encodeURIComponent(token)}`,
+      `${this.cookieName}=${encodeURIComponent(token)}`,
       'Path=/',
       'HttpOnly',
       'SameSite=Strict',
@@ -198,7 +206,7 @@ class Auth {
 
   authenticate(req) {
     const cookies = parseCookies(req.headers.cookie);
-    const token = cookies[COOKIE_NAME];
+    const token = cookies[this.cookieName];
     if (!token) return null;
     const payload = this.verifyToken(token);
     if (!payload) return null;
@@ -207,7 +215,7 @@ class Auth {
 
   logout(req) {
     const cookies = parseCookies(req.headers.cookie);
-    const token = cookies[COOKIE_NAME];
+    const token = cookies[this.cookieName];
     if (!token) return;
     const payload = this.verifyToken(token);
     if (payload) {
@@ -272,4 +280,4 @@ class Auth {
   }
 }
 
-module.exports = { Auth, parseCookies, COOKIE_NAME };
+module.exports = { Auth, parseCookies, deriveCookieName, COOKIE_PREFIX, LEGACY_COOKIE_NAME };

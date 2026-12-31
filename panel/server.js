@@ -14,26 +14,48 @@ const properties = require('./lib/properties');
 const versions = require('./lib/versions');
 const modrinth = require('./lib/modrinth');
 const backups = require('./lib/backups');
+const snapshots = require('./lib/snapshots');
 const storage = require('./lib/storage');
 const settingsSchema = require('./lib/settings-schema');
 const players = require('./lib/players');
+const mcAssets = require('./lib/mc-assets');
+const filesLib = require('./lib/files');
+const docker = require('./lib/docker');
 const { fetchBuffer, hostIs } = require('./lib/net');
-const { PlayitManager } = require('./lib/playit');
+const { loadAddons } = require('./lib/addons');
+const { MetricsTracker } = require('./lib/metrics');
+const { FleetProxy, verifyFleetKeyHeader, getFleetKey } = require('./lib/fleet-proxy');
+const serverRegistry = require('./lib/servers');
 const { httpError, HttpError, AsyncLock, ensureDir, readJson, writeJson, plainObject } = require('./lib/util');
 
 const SERVER_DIR = path.resolve(process.env.SERVER_DIR || '/Server');
 const DATA_DIR = path.join(SERVER_DIR, '.panel');
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const ADDONS_DIR = path.join(__dirname, 'addons');
 const PORT = Math.max(1, Math.min(65535, parseInt(process.env.PANEL_PORT || '8080', 10) || 8080));
 const BIND = process.env.PANEL_BIND || '0.0.0.0';
 const START_SCRIPT = process.env.PANEL_START_SCRIPT || '/start.sh';
 const AUTO_START = process.env.PANEL_AUTO_START !== 'false';
 const AUTO_RESTART = process.env.PANEL_AUTO_RESTART !== 'false';
-const PANEL_VERSION = '1.1.2';
+const PANEL_VERSION = '3.2.0';
+const AUTO_STOP_SIBLING = process.env.PANEL_AUTO_STOP_CONTAINER === 'true'
+  || (process.env.PANEL_AUTO_STOP_CONTAINER !== 'false' && Boolean(process.env.PANEL_PAIR_ID && process.env.PANEL_PAIR_ID !== 'minecraft-server'));
+let diskUsageCache = { at: 0, serverBytes: 0 };
+async function getCachedServerBytes() {
+  if (Date.now() - diskUsageCache.at < 30000) return diskUsageCache.serverBytes;
+  try {
+    const u = await storage.getStorageUsage(SERVER_DIR, DATA_DIR);
+    diskUsageCache = { at: Date.now(), serverBytes: Number(u.totalBytes) || 0 };
+  } catch { /* keep previous */ }
+  return diskUsageCache.serverBytes;
+}
 const MAX_BODY_BYTES = 256 * 1024;
+const fleetProxy = new FleetProxy();
+let currentPairIdCache = null;
 
 const auth = new Auth({
   dataDir: DATA_DIR,
+  instanceId: process.env.PANEL_PAIR_ID || `${DATA_DIR}:${PORT}`,
   username: process.env.PANEL_USERNAME || 'admin',
   password: process.env.PANEL_PASSWORD || null,
   sessionHours: parseFloat(process.env.PANEL_SESSION_HOURS || '24') || 24,
@@ -47,10 +69,31 @@ const pm = new ProcessManager({
   autoAcceptEula: process.env.PANEL_AUTO_ACCEPT_EULA !== 'false',
 });
 
-const playit = new PlayitManager({
-  serverDir: SERVER_DIR,
-  dataDir: DATA_DIR,
-  onActivity: (message, level) => pm.activity(message, level || 'info'),
+let addons = {
+  list: () => [],
+  has: () => false,
+  get: () => null,
+  handleApi: async () => false,
+  serveStatic: async () => false,
+  onStart: () => {},
+  onShutdown: async () => {},
+};
+
+const metrics = new MetricsTracker(DATA_DIR, async () => {
+  const srv = pm.getStatus();
+  const sys = await getSystemInfo(SERVER_DIR, srv.pid).catch(() => null);
+  const props = await properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} }));
+  const mem = sys && sys.memory;
+  const memPct = mem && mem.totalBytes ? (mem.usedBytes / mem.totalBytes) * 100 : 0;
+  return {
+    online: Boolean(srv.alive && srv.ready),
+    players: Array.isArray(srv.onlinePlayers) ? srv.onlinePlayers.length : 0,
+    maxPlayers: Number(props.properties['max-players']) || 20,
+    tps: typeof srv.tps === 'number' ? srv.tps : null,
+    memPct,
+    memUsedBytes: mem ? mem.usedBytes || 0 : 0,
+    cpuPct: sys && sys.cpu && typeof sys.cpu.percent === 'number' ? sys.cpu.percent : 0,
+  };
 });
 
 const lock = new AsyncLock();
@@ -342,6 +385,7 @@ const STATIC_FILES = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8', cache: 'no-store' },
   '/index.html': { file: 'index.html', type: 'text/html; charset=utf-8', cache: 'no-store' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+  '/mc-advancements.js': { file: 'mc-advancements.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
   '/style.css': { file: 'style.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
   '/favicon.svg': { file: 'favicon.svg', type: 'image/svg+xml', cache: 'public, max-age=86400' },
 };
@@ -400,22 +444,85 @@ async function getInstallInfoSafe() {
   return versions.readInstallInfo(SERVER_DIR).catch(() => ({ loader: 'unknown', inferred: true }));
 }
 
-async function buildStatus() {
+async function buildStatus(req) {
   const server = pm.getStatus();
-  const [system, install] = await Promise.all([
+  const [system, install, props, panelSettings, serverBytes] = await Promise.all([
     getSystemInfo(SERVER_DIR, server.pid),
     getInstallInfoSafe(),
+    properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} })),
+    storage.readPanelSettings(DATA_DIR).catch(() => ({ storage: { maxServerBytes: 0 } })),
+    getCachedServerBytes(),
   ]);
+  const maxServerBytes = Number(panelSettings && panelSettings.storage && panelSettings.storage.maxServerBytes) || 0;
+  const pct = maxServerBytes > 0 ? (serverBytes / maxServerBytes) * 100 : null;
+  system.diskLimit = {
+    serverBytes,
+    maxServerBytes,
+    pct,
+    nearLimit: pct !== null && pct >= 80 && pct < 100,
+    overLimit: pct !== null && pct >= 100,
+    volume: system.disk || null,
+  };
+  const serverPort = Number(props.properties['server-port']) || 25565;
+  const hostPort = parseInt(process.env.MINECRAFT_HOST_PORT || '', 10) || serverPort;
+  const hostHeader = req ? String(req.headers.host || 'localhost').split(':')[0] : 'localhost';
   const job = activeJobId ? jobs.get(activeJobId) : null;
   return {
     server,
     system,
     install,
+    network: {
+      serverPort,
+      hostPort,
+      panelPort: PORT,
+      address: `${hostHeader}:${hostPort}`,
+      playitInstalled: addons.has('playit'),
+    },
+    panelVersion: PANEL_VERSION,
     activeJob: job ? publicJob(job) : null,
   };
 }
 
+async function buildSessionPayload(csrf, expiresAt) {
+  if (!currentPairIdCache) currentPairIdCache = await serverRegistry.getCurrentPairId().catch(() => 'local');
+  const props = await properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} }));
+  const serverPort = Number(props.properties['server-port']) || 25565;
+  const hostPort = parseInt(process.env.MINECRAFT_HOST_PORT || '', 10) || serverPort;
+  return {
+    authenticated: true,
+    username: auth.username,
+    csrf,
+    expiresAt,
+    panelVersion: PANEL_VERSION,
+    serverId: currentPairIdCache,
+    currentPairId: currentPairIdCache,
+    hostPort,
+    panelPort: PORT,
+    addons: addons.list(),
+    fleetKeyEnabled: Boolean(getFleetKey()),
+  };
+}
+
 // ---------------- Backups & storage helpers ----------------
+
+async function performSnapshot({ label = '', auto = false, linkedBackupId = null, log = () => {} } = {}) {
+  const settings = await storage.readPanelSettings(DATA_DIR);
+  const lim = settings.storage;
+  const metaInfo = await getInstallInfoSafe();
+  const snap = await snapshots.createSnapshot(SERVER_DIR, DATA_DIR, {
+    label,
+    auto,
+    linkedBackupId,
+    log,
+    mcVersion: metaInfo.mcVersion || null,
+    loader: metaInfo.loader || null,
+    loaderVersion: metaInfo.loaderVersion || null,
+    build: metaInfo.build || null,
+    maxArchiveBytes: lim.backupQuotaBytes > 0 ? lim.backupQuotaBytes : 0,
+  });
+  log(`Created server snapshot ${snap.id} (${snap.fileCount} files, ${snap.modCount} mods).`, 'success');
+  return snap;
+}
 
 async function performBackup({ kind = 'world', label = '', auto = false, log = () => {} } = {}) {
   const settings = await storage.readPanelSettings(DATA_DIR);
@@ -424,7 +531,8 @@ async function performBackup({ kind = 'world', label = '', auto = false, log = (
   if (lim.maxServerBytes > 0) {
     const usage = await storage.getStorageUsage(SERVER_DIR, DATA_DIR);
     if (usage.totalBytes >= lim.maxServerBytes) {
-      throw httpError(400, 'Server storage limit reached. Raise the limit or free up space before creating a backup.');
+      log('Warning: server disk usage exceeds the configured disk limit.', 'warn');
+      pm.activity('Server disk usage exceeds the configured disk limit.', 'warn');
     }
   }
   const wasReady = pm.isAlive() && pm.getStatus().ready;
@@ -442,8 +550,48 @@ async function performBackup({ kind = 'world', label = '', auto = false, log = (
   }
   try {
     const metaInfo = await getInstallInfoSafe();
+    if (backupKind === 'full') {
+      // Full backup = separate server software snapshot + world backup linked together.
+      const baseLabel = label || 'Full backup';
+      log('Step 1/2: Creating server software snapshot…');
+      const snap = await performSnapshot({
+        label: `${baseLabel} (software)`,
+        auto,
+        log,
+      });
+      log('Step 2/2: Creating world backup…');
+      let worldMeta;
+      try {
+        worldMeta = await backups.createBackup(SERVER_DIR, DATA_DIR, {
+          kind: 'world',
+          label: `${baseLabel} (world)`,
+          auto,
+          log,
+          mcVersion: metaInfo.mcVersion || null,
+          loader: metaInfo.loader || null,
+          maxArchiveBytes: lim.backupQuotaBytes > 0 ? lim.backupQuotaBytes : 0,
+        });
+      } catch (err) {
+        await snapshots.deleteSnapshot(DATA_DIR, snap.id).catch(() => {});
+        throw err;
+      }
+      const meta = await backups.createCompositeFullRecord(DATA_DIR, {
+        snapshot: snap,
+        worldBackup: worldMeta,
+        label: baseLabel,
+        auto,
+      });
+      const pruned = await backups.pruneBackups(DATA_DIR, {
+        maxBackups: lim.maxBackups,
+        quotaBytes: lim.backupQuotaBytes,
+        log,
+      });
+      log(`Created full backup ${meta.id} (snapshot ${snap.id} + world ${worldMeta.id}).`, 'success');
+      if (pruned.length) log(`Pruned ${pruned.length} older backup${pruned.length === 1 ? '' : 's'}.`, 'info');
+      return { ...meta, pruned: pruned.length };
+    }
     const meta = await backups.createBackup(SERVER_DIR, DATA_DIR, {
-      kind: backupKind,
+      kind: 'world',
       label,
       auto,
       log,
@@ -460,7 +608,7 @@ async function performBackup({ kind = 'world', label = '', auto = false, log = (
       quotaBytes: lim.backupQuotaBytes,
       log,
     });
-    log(`Created ${backupKind} backup ${meta.id} (${meta.fileCount} files, ${meta.sizeBytes} bytes).`, 'success');
+    log(`Created world backup ${meta.id} (${meta.fileCount} files, ${meta.sizeBytes} bytes).`, 'success');
     if (pruned.length) log(`Pruned ${pruned.length} older backup${pruned.length === 1 ? '' : 's'}.`, 'info');
     return { ...meta, pruned: pruned.length };
   } finally {
@@ -472,6 +620,41 @@ async function performBackup({ kind = 'world', label = '', auto = false, log = (
       }
     }
   }
+}
+
+async function restoreSnapshotJob(id, log) {
+  const meta = await snapshots.getSnapshot(DATA_DIR, id);
+  const settings = await storage.readPanelSettings(DATA_DIR);
+  const wasAlive = pm.isAlive() || pm.getStatus().state === 'stopping';
+  if (wasAlive) {
+    log('Stopping Minecraft server before switching snapshot…');
+    await pm.stop();
+  }
+  try {
+    log('Saving safety snapshot of current server software…');
+    await performSnapshot({ label: `Before restoring ${meta.id}`, auto: true, log });
+  } catch (err) {
+    log(`Skipped pre-restore safety snapshot: ${err.message}`, 'warn');
+  }
+  const result = await snapshots.applySnapshot(SERVER_DIR, DATA_DIR, meta.id, {
+    log,
+    maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
+  });
+  await properties.ensureEula(SERVER_DIR);
+  let started = false;
+  let startError = null;
+  if (wasAlive) {
+    log('Starting Minecraft server with restored snapshot…');
+    try {
+      await pm.start();
+      started = true;
+    } catch (err) {
+      startError = err.message;
+      log(`Snapshot restored, but the server did not start: ${err.message}`, 'warn');
+    }
+  }
+  pm.activity(`Restored server snapshot ${meta.id}.`, 'success');
+  return { ...result, started, startError };
 }
 
 async function restoreBackupJob(id, log) {
@@ -493,6 +676,35 @@ async function restoreBackupJob(id, log) {
     });
   } catch (err) {
     log(`Skipped pre-restore safety backup: ${err.message}`, 'warn');
+  }
+  if (meta.composite && meta.snapshotId && meta.worldBackupId) {
+    log(`Restoring full backup ${meta.id}: software snapshot + world…`);
+    const snapRes = await snapshots.applySnapshot(SERVER_DIR, DATA_DIR, meta.snapshotId, {
+      log,
+      maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
+    });
+    const worldMeta = await backups.getBackup(DATA_DIR, meta.worldBackupId);
+    const tmpRoot = path.join(DATA_DIR, 'tmp', `restore-${crypto.randomBytes(6).toString('hex')}`);
+    await ensureDir(tmpRoot);
+    let worldRes;
+    try {
+      await backups.extractTarGz(backups.backupPaths(DATA_DIR, worldMeta.id).archive, tmpRoot, {
+        log,
+        maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
+      });
+      worldRes = await backups.applyExtractedBackup(SERVER_DIR, tmpRoot, DATA_DIR, worldMeta, log);
+    } finally {
+      await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+    await properties.ensureEula(SERVER_DIR);
+    let started = false;
+    let startError = null;
+    if (wasAlive) {
+      log('Starting Minecraft server after full restore…');
+      try { await pm.start(); started = true; } catch (err) { startError = err.message; log(`Restore succeeded, but the server did not start: ${err.message}`, 'warn'); }
+    }
+    pm.activity(`Restored full backup ${meta.id}.`, 'success');
+    return { restored: meta.id, type: 'full', composite: true, snapshot: snapRes, world: worldRes, started, startError };
   }
   const tmpRoot = path.join(DATA_DIR, 'tmp', `restore-${crypto.randomBytes(6).toString('hex')}`);
   await ensureDir(tmpRoot);
@@ -640,14 +852,18 @@ async function handleApi(req, res, url) {
 
   if (pathname === '/api/session' && method === 'GET') {
     const session = auth.authenticate(req);
-    if (!session) return sendJson(res, 200, { authenticated: false });
-    return sendJson(res, 200, {
-      authenticated: true,
-      username: auth.username,
-      csrf: session.csrf,
-      expiresAt: session.payload.exp,
-      panelVersion: PANEL_VERSION,
-    });
+    if (!session) return sendJson(res, 200, { authenticated: false, panelVersion: PANEL_VERSION });
+    return sendJson(res, 200, await buildSessionPayload(session.csrf, session.payload.exp));
+  }
+
+  // Optional internal fleet SSO (only active when PANEL_FLEET_KEY >= 24 chars is set).
+  if (pathname === '/api/fleet/sso' && method === 'POST') {
+    if (!verifyFleetKeyHeader(req)) {
+      throw httpError(401, 'Fleet SSO is not enabled or key mismatch');
+    }
+    const issued = auth.issueSession(req);
+    res.setHeader('Set-Cookie', issued.cookie);
+    return sendJson(res, 200, { ok: true, ...(await buildSessionPayload(issued.csrf, issued.expiresAt)) });
   }
 
   if (pathname === '/api/login' && method === 'POST') {
@@ -669,7 +885,7 @@ async function handleApi(req, res, url) {
     auth.resetLoginFailures(ip);
     const session = auth.issueSession(req);
     res.setHeader('Set-Cookie', session.cookie);
-    return sendJson(res, 200, { ok: true, username: auth.username, csrf: session.csrf, expiresAt: session.expiresAt });
+    return sendJson(res, 200, { ok: true, ...(await buildSessionPayload(session.csrf, session.expiresAt)) });
   }
 
   // Everything below requires an authenticated session.
@@ -680,9 +896,115 @@ async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/logout' && method === 'POST') {
+    fleetProxy.clearSession(fleetProxy.hashSessionKey(session));
     auth.logout(req);
     res.setHeader('Set-Cookie', auth.clearCookie(req));
     return sendJson(res, 200, { ok: true });
+  }
+
+  // ----- Fleet auth & transparent server proxy -----
+  const fleetMatch = pathname.match(/^\/api\/fleet\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(\/.*)?$/);
+  if (fleetMatch) {
+    const pairId = fleetMatch[1];
+    const sub = fleetMatch[2] || '';
+    const sessionKey = fleetProxy.hashSessionKey(session);
+    const target = await serverRegistry.resolveServerTarget(pairId);
+
+    if ((sub === '/auth-status' || sub === '/session') && method === 'GET') {
+      if (target.isCurrent) {
+        return sendJson(res, 200, {
+          connected: true,
+          connectionState: 'local',
+          isCurrent: true,
+          running: true,
+          pairId: target.pairId,
+          name: target.defaultName,
+          addons: addons.list(),
+        });
+      }
+      if (!target.running) {
+        return sendJson(res, 200, {
+          connected: false,
+          connectionState: 'offline',
+          isCurrent: false,
+          running: false,
+          pairId: target.pairId,
+          name: target.defaultName,
+          addons: [],
+        });
+      }
+      const sess = await fleetProxy.ensureSession(sessionKey, target).catch(() => null);
+      return sendJson(res, 200, {
+        connected: Boolean(sess),
+        connectionState: sess ? 'connected' : 'auth_required',
+        isCurrent: false,
+        running: true,
+        sso: Boolean(sess && sess.sso),
+        pairId: target.pairId,
+        name: target.defaultName,
+        addons: sess && Array.isArray(sess.addons) ? sess.addons : [],
+      });
+    }
+
+    if ((sub === '/login' || sub === '/connect') && method === 'POST') {
+      if (target.isCurrent) {
+        return sendJson(res, 200, { ok: true, connected: true, connectionState: 'local', isCurrent: true, addons: addons.list() });
+      }
+      const body = await readJsonBody(req);
+      const rec = await fleetProxy.loginRemote(sessionKey, target, body.username, body.password);
+      return sendJson(res, 200, {
+        ok: true,
+        connected: true,
+        connectionState: 'connected',
+        username: rec.username,
+        pairId: target.pairId,
+        addons: Array.isArray(rec.addons) ? rec.addons : [],
+      });
+    }
+
+    if (sub === '/logout' && method === 'POST') {
+      fleetProxy.clearSession(sessionKey, target.pairId);
+      return sendJson(res, 200, { ok: true, connected: false });
+    }
+
+    // Safe addon asset proxy so switching from a no-playit hub to a with-playit server loads its UI cleanly.
+    const addonAssetMatch = sub.match(/^\/addon-asset\/([a-z0-9][a-z0-9_-]{0,31})\/([A-Za-z0-9_.-]+\.(?:js|css))$/);
+    if (addonAssetMatch && method === 'GET') {
+      if (target.isCurrent) {
+        const ok = await addons.serveStatic(req, res, `/addons/${addonAssetMatch[1]}/${addonAssetMatch[2]}`);
+        if (ok) return;
+        throw httpError(404, 'Addon asset not found');
+      }
+      if (!target.running || !target.baseUrl) throw httpError(503, 'Remote server is offline');
+      const assetUrl = new URL(`/addons/${addonAssetMatch[1]}/${addonAssetMatch[2]}`, target.baseUrl);
+      const mod = assetUrl.protocol === 'https:' ? require('https') : require('http');
+      await new Promise((resolve, reject) => {
+        const r = mod.get(assetUrl, { timeout: 8000 }, (pr) => {
+          const out = { 'Cache-Control': 'no-cache' };
+          if (pr.headers['content-type']) out['Content-Type'] = pr.headers['content-type'];
+          if (pr.headers['content-length']) out['Content-Length'] = pr.headers['content-length'];
+          res.writeHead(pr.statusCode || 404, out);
+          pr.pipe(res);
+          pr.on('end', resolve);
+          pr.on('error', reject);
+        });
+        r.on('error', reject);
+      });
+      return;
+    }
+
+    // Forward /api/fleet/:pairId/api/... -> remote /api/...
+    if (sub.startsWith('/api/')) {
+      if (target.isCurrent) {
+        // Rewrite URL internally and let standard local handlers serve it.
+        const rewritten = new URL(`${sub}${url.search}`, 'http://localhost');
+        return handleApi(req, res, rewritten);
+      }
+      await fleetProxy.proxyRequest(req, res, sessionKey, target, `${sub}${url.search}`);
+      return;
+    }
+
+    throw httpError(404, 'Not found');
   }
 
   if (pathname === '/api/events' && method === 'GET') {
@@ -690,7 +1012,7 @@ async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/status' && method === 'GET') {
-    return sendJson(res, 200, await buildStatus());
+    return sendJson(res, 200, await buildStatus(req));
   }
 
   if (pathname === '/api/logs' && method === 'GET') {
@@ -710,7 +1032,17 @@ async function handleApi(req, res, url) {
     await lock.run(async () => {
       await pm.stop();
     });
-    return sendJson(res, 200, { status: pm.getStatus() });
+    if (AUTO_STOP_SIBLING) {
+      pm.activity('Sibling MC server stopped — shutting down container to free RAM…', 'info');
+      setTimeout(async () => {
+        try {
+          if (pm.isAlive()) return;
+          const self = await require('./lib/docker').getSelfContainer();
+          if (self && self.Id) await require('./lib/docker').stopContainer(self.Id, 10);
+        } catch { /* ignore */ }
+      }, 3000).unref?.();
+    }
+    return sendJson(res, 200, { status: pm.getStatus(), autoStopContainer: AUTO_STOP_SIBLING });
   }
 
   if (pathname === '/api/server/restart' && method === 'POST') {
@@ -802,98 +1134,35 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, detail);
   }
 
-  // ----- Playit.gg (paired agent container + tunnels) -----
-  if (pathname === '/api/playit' && method === 'GET') {
-    const status = await playit.getStatus({ refreshAgent: url.searchParams.get('refresh') === '1' });
-    return sendJson(res, 200, status);
+  // ----- Addons, metrics & direct network info -----
+  if (pathname === '/api/addons' && method === 'GET') {
+    return sendJson(res, 200, { addons: addons.list() });
   }
 
-  if (pathname === '/api/playit/link/start' && method === 'POST') {
-    const link = await playit.startLink();
-    return sendJson(res, 200, { link });
+  if (pathname === '/api/metrics' && method === 'GET') {
+    return sendJson(res, 200, metrics.getSummary());
   }
 
-  if (pathname === '/api/playit/link/poll' && method === 'POST') {
-    const poll = await playit.pollLink();
-    return sendJson(res, 200, { poll });
-  }
-
-  if (pathname === '/api/playit/link/cancel' && method === 'POST') {
-    return sendJson(res, 200, playit.cancelLink());
-  }
-
-  if (pathname === '/api/playit/key' && method === 'POST') {
-    const body = await readJsonBody(req);
-    if (typeof body.secretKey !== 'string') throw httpError(400, 'secretKey is required');
-    const result = await playit.setManualKey(body.secretKey, { start: body.start !== false });
-    return sendJson(res, 200, { ok: true, ...result, status: await playit.getStatus({ refreshAgent: true }) });
-  }
-
-  if (pathname === '/api/playit/unlink' && method === 'POST') {
-    const body = await readJsonBody(req);
-    const result = await playit.unlink({ deleteTunnels: body.deleteTunnels === true });
-    return sendJson(res, 200, { ok: true, ...result, status: await playit.getStatus({ refreshAgent: true }) });
-  }
-
-  if (pathname === '/api/playit/tunnels' && method === 'GET') {
-    return sendJson(res, 200, { tunnels: await playit.listTunnels() });
-  }
-
-  if (pathname === '/api/playit/tunnels' && method === 'POST') {
-    const body = await readJsonBody(req);
-    const created = await playit.createTunnel({
-      name: body.name,
-      localPort: body.localPort,
-      localIp: body.localIp,
-      portType: body.portType,
-      region: body.region,
+  if (pathname === '/api/network/info' && method === 'GET') {
+    const props = await properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} }));
+    const serverPort = Number(props.properties['server-port']) || 25565;
+    const hostHeader = String(req.headers.host || 'localhost').split(':')[0];
+    const gameHostPort = parseInt(process.env.MINECRAFT_HOST_PORT || '', 10) || serverPort;
+    return sendJson(res, 200, {
+      serverPort,
+      hostPort: gameHostPort,
+      panelPort: PORT,
+      address: `${hostHeader}:${gameHostPort}`,
+      playitInstalled: addons.has('playit'),
     });
-    return sendJson(res, 200, { ok: true, tunnel: created, tunnels: await playit.listTunnels().catch(() => []) });
   }
 
-  const playitTunnelMatch = pathname.match(/^\/api\/playit\/tunnels\/([A-Za-z0-9][A-Za-z0-9_-]{7,79})(\/delete)?$/);
-  if (playitTunnelMatch && method === 'POST') {
-    const tunnelId = playitTunnelMatch[1];
-    if (playitTunnelMatch[2] === '/delete') {
-      await playit.deleteTunnel(tunnelId);
-      return sendJson(res, 200, { ok: true, tunnels: await playit.listTunnels().catch(() => []) });
-    }
-    const body = await readJsonBody(req);
-    await playit.updateTunnel(tunnelId, {
-      name: body.name,
-      localIp: body.localIp,
-      localPort: body.localPort,
-      enabled: body.enabled,
-    });
-    return sendJson(res, 200, { ok: true, tunnels: await playit.listTunnels().catch(() => []) });
+  // Optional addon API routes (e.g. /api/playit/* when the playit addon is installed)
+  if (await addons.handleApi(req, res, url, { sendJson, readJsonBody })) {
+    return;
   }
-
-  const playitAgentMatch = pathname.match(/^\/api\/playit\/agent\/(start|stop|restart|recreate|remove)$/);
-  if (playitAgentMatch && method === 'POST') {
-    const action = playitAgentMatch[1];
-    let body = {};
-    try {
-      body = await readJsonBody(req);
-    } catch (err) {
-      if (err.status !== 415) throw err;
-    }
-    let result;
-    if (action === 'start') result = await playit.startAgent({ pull: body.pull === true });
-    else if (action === 'stop') result = await playit.stopAgent();
-    else if (action === 'restart') result = await playit.restartAgent({ pull: body.pull === true });
-    else if (action === 'recreate') result = await playit.recreateAgent({ pull: body.pull !== false });
-    else result = await playit.removeAgent();
-    return sendJson(res, 200, { ok: true, result, status: await playit.getStatus({ refreshAgent: true }) });
-  }
-
-  if (pathname === '/api/playit/logs' && method === 'GET') {
-    return sendJson(res, 200, await playit.getAgentLogs({ tail: url.searchParams.get('tail') || '200' }));
-  }
-
-  if (pathname === '/api/playit/routing' && method === 'POST') {
-    const body = await readJsonBody(req);
-    const result = await playit.setRouting({ disableIp6: body.disableIp6 === true, automatic: body.automatic !== false });
-    return sendJson(res, 200, { ok: true, ...result });
+  if (pathname.startsWith('/api/playit')) {
+    throw httpError(404, 'The Playit.gg addon is not installed in this panel build. Expose port 25565 directly or install the playit addon build.');
   }
 
   // ----- Backups -----
@@ -947,11 +1216,12 @@ async function handleApi(req, res, url) {
     }
     if (action === 'download' && method === 'GET') {
       const meta = await backups.getBackup(DATA_DIR, backupId);
-      const file = backups.backupPaths(DATA_DIR, backupId).archive;
+      const targetId = meta.composite && meta.worldBackupId ? meta.worldBackupId : meta.id;
+      const file = backups.backupPaths(DATA_DIR, targetId).archive;
       const stat = await fsp.stat(file);
       res.writeHead(200, {
         'Content-Type': 'application/gzip',
-        'Content-Disposition': `attachment; filename="${meta.id}.tar.gz"`,
+        'Content-Disposition': `attachment; filename="${meta.id}${meta.composite ? '-world' : ''}.tar.gz"`,
         'Content-Length': stat.size,
         'Cache-Control': 'no-store',
       });
@@ -963,6 +1233,59 @@ async function handleApi(req, res, url) {
           /* ignore */
         }
       });
+      stream.pipe(res);
+      return;
+    }
+  }
+
+  // ----- Server software snapshots (separate from world backups) -----
+  if (pathname === '/api/snapshots' && method === 'GET') {
+    const list = await snapshots.listSnapshots(DATA_DIR);
+    const totalBytes = list.reduce((sum, s) => sum + s.sizeBytes, 0);
+    return sendJson(res, 200, { snapshots: list, totalBytes });
+  }
+
+  if (pathname === '/api/snapshots' && method === 'POST') {
+    requireNoJob();
+    const body = await readJsonBody(req);
+    const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : '';
+    const job = startJob('snapshot', 'Create server software snapshot', async (log) => {
+      const meta = await performSnapshot({ label, auto: false, log });
+      pm.activity(`Created server snapshot ${meta.id}.`, 'success');
+      return meta;
+    });
+    return sendJson(res, 202, { jobId: job.id, job: publicJob(job) });
+  }
+
+  const snapMatch = pathname.match(/^\/api\/snapshots\/(snap-[A-Za-z0-9_-]{6,80})(?:\/(restore|download))?$/);
+  if (snapMatch) {
+    const snapId = snapMatch[1];
+    const action = snapMatch[2] || '';
+    if (!action && method === 'DELETE') {
+      requireNoJob();
+      const result = await lock.run(() => snapshots.deleteSnapshot(DATA_DIR, snapId));
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+    if (action === 'restore' && method === 'POST') {
+      requireNoJob();
+      await snapshots.getSnapshot(DATA_DIR, snapId);
+      const job = startJob('snapshot-restore', `Restore snapshot ${snapId}`, async (log) => {
+        return restoreSnapshotJob(snapId, log);
+      });
+      return sendJson(res, 202, { jobId: job.id, job: publicJob(job) });
+    }
+    if (action === 'download' && method === 'GET') {
+      const meta = await snapshots.getSnapshot(DATA_DIR, snapId);
+      const file = snapshots.snapshotPaths(DATA_DIR, snapId).archive;
+      const stat = await fsp.stat(file);
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Content-Disposition': `attachment; filename="${meta.id}.tar.gz"`,
+        'Content-Length': stat.size,
+        'Cache-Control': 'no-store',
+      });
+      const stream = fs.createReadStream(file);
+      stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
       stream.pipe(res);
       return;
     }
@@ -983,9 +1306,9 @@ async function handleApi(req, res, url) {
     if (lim.maxServerBytes > 0) {
       const usage = await storage.getStorageUsage(SERVER_DIR, DATA_DIR);
       if (usage.totalBytes >= lim.maxServerBytes) {
-        throw httpError(400, 'Server storage limit reached. Raise the limit or free up space before importing.');
+        pm.activity('Warning: importing while over the configured server disk limit.', 'warn');
       }
-      remainingMax = Math.max(1, lim.maxServerBytes - usage.totalBytes);
+      remainingMax = Math.max(remainingMax, 50 * 1024 * 1024 * 1024);
     }
     const replace = url.searchParams.get('replace') === '1';
     const uploadPath = path.join(DATA_DIR, 'tmp', `import-${crypto.randomBytes(8).toString('hex')}.upload`);
@@ -1074,6 +1397,294 @@ async function handleApi(req, res, url) {
       }
     });
     return sendJson(res, 202, { jobId: job.id, job: publicJob(job) });
+  }
+
+  // ----- Multi-server orchestrator / fleet controls -----
+  if (pathname === '/api/servers' && method === 'GET') {
+    const sessionKey = fleetProxy.hashSessionKey(session);
+    const props = await properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} }));
+    const meta = await getInstallInfoSafe();
+    const list = await serverRegistry.listServers(DATA_DIR, {
+      localStatus: pm.getStatus(),
+      localPort: Number(props.properties['server-port']) || 25565,
+      localMaxPlayers: Number(props.properties['max-players']) || 20,
+      localVersion: meta && meta.mcVersion ? `${meta.loader && meta.loader !== 'unknown' ? `${meta.loader} ` : ''}${meta.mcVersion}` : null,
+      localAddons: addons.list().filter((a) => a.enabled).map((a) => a.id),
+      resolveConnection: async (srv) => {
+        const target = { pairId: srv.pairId, defaultName: srv.defaultName, running: srv.running, baseUrl: srv._baseUrl };
+        const peek = fleetProxy.peekSession(sessionKey, target);
+        if (peek.connected) {
+          return { ...peek, addons: peek.addons.filter((a) => a.enabled).map((a) => a.id) };
+        }
+        // Only try SSO automatically when a fleet key is configured.
+        if (getFleetKey() && target.running && target.baseUrl) {
+          const sso = await fleetProxy.trySso(sessionKey, target).catch(() => null);
+          if (sso) {
+            return {
+              connected: true,
+              connectionState: 'connected',
+              sso: true,
+              addons: (sso.addons || []).filter((a) => a.enabled).map((a) => a.id),
+            };
+          }
+        }
+        return peek;
+      },
+    });
+    return sendJson(res, 200, { ...list, fleetKeyEnabled: Boolean(getFleetKey()) });
+  }
+
+  if (pathname === '/api/servers/names' && method === 'PUT') {
+    const body = await readJsonBody(req);
+    const result = await serverRegistry.renameServer(DATA_DIR, body.pairId, body.name);
+    return sendJson(res, 200, result);
+  }
+
+  if (pathname === '/api/servers/stop-others' && method === 'POST') {
+    const result = await serverRegistry.stopOtherServers();
+    if (result.stopped.length) pm.activity(`Stopped ${result.stopped.length} sibling server container(s).`, 'info');
+    return sendJson(res, 200, result);
+  }
+
+  if (pathname === '/api/servers/cleanup' && method === 'POST') {
+    const result = await serverRegistry.cleanupOrphans();
+    if (result.removed.length) pm.activity(`Cleaned up ${result.removed.length} orphan helper container(s).`, 'info');
+    return sendJson(res, 200, result);
+  }
+
+  const serverDeleteMatch = pathname.match(/^\/api\/servers\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})$/);
+  if (serverDeleteMatch && method === 'DELETE') {
+    const result = await serverRegistry.removeServerContainer(DATA_DIR, serverDeleteMatch[1]);
+    fleetProxy.clearSession(fleetProxy.hashSessionKey(session), serverDeleteMatch[1]);
+    pm.activity(`Removed stopped container "${result.removed}" (world data kept intact).`, 'info');
+    return sendJson(res, 200, result);
+  }
+
+  const serverActionMatch = pathname.match(/^\/api\/servers\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/(start|stop|restart)$/);
+  if (serverActionMatch && method === 'POST') {
+    const result = await serverRegistry.serverAction(DATA_DIR, serverActionMatch[1], serverActionMatch[2]);
+    if (serverActionMatch[2] === 'stop') {
+      fleetProxy.clearSession(fleetProxy.hashSessionKey(session), serverActionMatch[1]);
+    }
+    return sendJson(res, 200, result);
+  }
+
+  const serverPortsMatch = pathname.match(/^\/api\/servers\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/ports$/);
+  if (serverPortsMatch && method === 'POST') {
+    const body = await readJsonBody(req);
+    const publish = body.publish === true;
+    const hostPort = body.hostPort ? Number(body.hostPort) : undefined;
+    const result = await serverRegistry.setServerPortPublishing(serverPortsMatch[1], publish, hostPort);
+    pm.activity(`${result.published ? `Published MC port :${result.hostPort}` : 'Unpublished MC host port'} for ${result.pairId}.`, 'info');
+    return sendJson(res, 200, result);
+  }
+
+  // ----- Dynamic Minecraft Assets (advancements tree, item textures, lang/enchant meta, player heads) -----
+  if (pathname === '/api/assets/meta' && method === 'GET') {
+    const refresh = url.searchParams.get('refresh') === '1';
+    const meta = await mcAssets.getAssetMetadata(SERVER_DIR, { forceRefresh: refresh });
+    return sendJson(res, 200, meta);
+  }
+
+  if (pathname === '/api/assets/advancements' && method === 'GET') {
+    const refresh = url.searchParams.get('refresh') === '1';
+    const tree = await mcAssets.getAdvancementsTree(SERVER_DIR, { forceRefresh: refresh, ensureAssets: true });
+    return sendJson(res, 200, tree);
+  }
+
+  if (pathname === '/api/assets/server-icon' && method === 'GET') {
+    // Serve server-icon.png directly from disk (no duplicate memory cache!) with lightweight ETag.
+    const iconFile = path.join(SERVER_DIR, 'server-icon.png');
+    const st = await fsp.stat(iconFile).catch(() => null);
+    if (st && st.isFile() && st.size > 0) {
+      const etag = `"si-${st.size}-${Math.floor(st.mtimeMs)}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' });
+        return res.end();
+      }
+      const buf = await fsp.readFile(iconFile);
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'no-cache',
+        'ETag': etag,
+        'Content-Length': buf.length,
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      });
+      return res.end(buf);
+    }
+    const buf = await mcAssets.getServerIcon(SERVER_DIR);
+    if (!buf) return sendJson(res, 404, { error: 'Server icon unavailable' });
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'no-cache',
+      'Content-Length': buf.length,
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    });
+    return res.end(buf);
+  }
+
+  if (pathname === '/api/assets/server-icon' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const dataUrl = String(body.dataUrl || '');
+    const m = dataUrl.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+    if (!m) throw httpError(400, 'Expected a base64 PNG image (data:image/png;base64,...)');
+    const buf = Buffer.from(m[1], 'base64');
+    if (buf.length < 33 || buf.length > 256 * 1024) throw httpError(400, 'PNG size must be under 256 KB');
+    if (buf.readUInt32BE(0) !== 0x89504e47) throw httpError(400, 'Invalid PNG signature');
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width !== 64 || height !== 64) throw httpError(400, `Server icon must be exactly 64×64 PNG (got ${width}×${height})`);
+    const target = path.join(SERVER_DIR, 'server-icon.png');
+    const tmp = `${target}.tmp-${Date.now()}`;
+    await fsp.writeFile(tmp, buf);
+    await fsp.rename(tmp, target);
+    pm.activity('Updated server-icon.png (64×64). Restart Minecraft to broadcast it in-game.', 'success');
+    return sendJson(res, 200, { ok: true, size: buf.length });
+  }
+
+  if (pathname === '/api/assets/server-icon' && method === 'DELETE') {
+    await fsp.rm(path.join(SERVER_DIR, 'server-icon.png'), { force: true }).catch(() => {});
+    pm.activity('Removed custom server-icon.png (reverted to default).', 'info');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === '/api/assets/hud' && method === 'GET') {
+    const sprite = url.searchParams.get('sprite') || '';
+    const buf = await mcAssets.getHudSprite(SERVER_DIR, sprite);
+    if (!buf) return sendJson(res, 404, { error: 'HUD sprite not available' });
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'private, max-age=3600',
+      'Content-Length': buf.length,
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    });
+    return res.end(buf);
+  }
+
+  if (pathname === '/api/assets/texture' && method === 'GET') {
+    const itemId = url.searchParams.get('id') || '';
+    const buf = await mcAssets.getItemTexture(SERVER_DIR, itemId);
+    if (!buf) return sendJson(res, 404, { error: 'Texture not cached' });
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'private, max-age=86400',
+      'Content-Length': buf.length,
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    });
+    return res.end(buf);
+  }
+
+  if (pathname === '/api/assets/player-head' && method === 'GET') {
+    const uuid = url.searchParams.get('uuid') || '';
+    const name = url.searchParams.get('name') || '';
+    const buf = await mcAssets.getPlayerHead(SERVER_DIR, uuid, name);
+    if (!buf) return sendJson(res, 404, { error: 'Avatar unavailable' });
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'private, max-age=3600',
+      'Content-Length': buf.length,
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    });
+    return res.end(buf);
+  }
+
+  // ----- Strictly whitelisted Server Files / Config Editor (no arbitrary uploads!) -----
+  if (pathname === '/api/files' && method === 'GET') {
+    const rel = url.searchParams.get('path') || '';
+    return sendJson(res, 200, await filesLib.listDir(SERVER_DIR, rel));
+  }
+
+  if (pathname === '/api/files/read' && method === 'GET') {
+    const rel = url.searchParams.get('path') || '';
+    return sendJson(res, 200, await filesLib.readFile(SERVER_DIR, rel));
+  }
+
+  if (pathname === '/api/files/write' && method === 'PUT') {
+    const body = await readJsonBody(req);
+    const result = await filesLib.writeFile(SERVER_DIR, String(body.path || ''), body.content);
+    pm.activity(`Saved config file: ${result.path}`, 'success');
+    return sendJson(res, 200, result);
+  }
+
+  // ----- Server Memory / Resource Limits -----
+  if (pathname === '/api/resources' && method === 'GET') {
+    const sys = await getSystemInfo(SERVER_DIR, pm.getStatus().pid);
+    const totalHostBytes = require('os').totalmem();
+    const freeHostBytes = require('os').freemem();
+    let containerMemoryLimit = 0;
+    let canUpdateContainer = false;
+    try {
+      const self = await docker.getSelfContainer();
+      if (self && self.Id) {
+        canUpdateContainer = true;
+        containerMemoryLimit = Number(self.HostConfig && self.HostConfig.Memory) || 0;
+      }
+    } catch { /* docker optional */ }
+    const memCfg = await readJson(path.join(DATA_DIR, 'memory.json'), {}).catch(() => ({}));
+    return sendJson(res, 200, {
+      hostTotalBytes: totalHostBytes,
+      hostFreeBytes: freeHostBytes,
+      usedBytes: sys.memory ? sys.memory.usedBytes || 0 : 0,
+      containerLimitBytes: containerMemoryLimit,
+      configuredJvmMb: Number(memCfg.jvmMaxMb) || null,
+      canUpdateContainer,
+      cpuCount: sys.cpuCount || 1,
+    });
+  }
+
+  if (pathname === '/api/resources' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const totalHostMb = Math.floor(require('os').totalmem() / (1024 * 1024));
+    const limitMb = body.limitMb === null || body.limitMb === 0 ? 0 : Math.floor(Number(body.limitMb));
+    if (limitMb !== 0 && (!Number.isFinite(limitMb) || limitMb < 512 || limitMb > totalHostMb)) {
+      throw httpError(400, `Memory limit must be 0 (unlimited) or between 512 MB and ${totalHostMb} MB`);
+    }
+    const jvmMb = body.jvmMaxMb === null || body.jvmMaxMb === undefined || body.jvmMaxMb === '' ? null : Math.floor(Number(body.jvmMaxMb));
+    if (jvmMb !== null && (!Number.isFinite(jvmMb) || jvmMb < 512 || (limitMb > 0 && jvmMb > limitMb))) {
+      throw httpError(400, `JVM max memory must be between 512 MB and ${limitMb || totalHostMb} MB`);
+    }
+
+    let dockerUpdated = false;
+    const self = await docker.getSelfContainer().catch(() => null);
+    if (self && self.Id && limitMb > 0) {
+      await docker.updateContainer(self.Id, { memoryBytes: limitMb * 1024 * 1024 });
+      dockerUpdated = true;
+    }
+    // Persist JVM hint & write user_jvm_args.txt safely when JVM max specified
+    const prevMemCfg = await readJson(path.join(DATA_DIR, 'memory.json'), {}).catch(() => ({}));
+    const prevJvmMb = prevMemCfg.jvmMaxMb;
+    await writeJson(path.join(DATA_DIR, 'memory.json'), { limitMb, jvmMaxMb: jvmMb, updatedAt: new Date().toISOString() }, 0o600);
+    if (jvmMb !== null) {
+      const jvmFile = path.join(SERVER_DIR, 'user_jvm_args.txt');
+      await fsp.writeFile(jvmFile, `# Managed by Obsidian Panel\n-Xms${Math.max(512, Math.floor(jvmMb / 2))}M\n-Xmx${jvmMb}M\n`, 'utf8').catch(() => {});
+    }
+    const jvmChanged = jvmMb !== null && Number(prevJvmMb) !== jvmMb;
+    const restartRequired = Boolean(jvmChanged && pm.isAlive());
+    pm.activity(`Updated memory limit to ${limitMb ? `${(limitMb / 1024).toFixed(1)} GB` : 'Unlimited'}${jvmMb ? ` (JVM -Xmx${jvmMb}M)` : ''}.${restartRequired ? ' Restart MC to apply new -Xmx.' : ''}`, restartRequired ? 'warn' : 'success');
+    return sendJson(res, 200, { ok: true, limitMb, jvmMaxMb: jvmMb, dockerUpdated, restartRequired });
+  }
+
+  // ----- Console autocomplete metadata -----
+  if (pathname === '/api/console/autocomplete' && method === 'GET') {
+    const pData = await players.listPlayers(SERVER_DIR, { onlinePlayers: [...pm.onlinePlayers] }).catch(() => ({ players: [] }));
+    const playerNames = [...new Set((pData.players || []).map((p) => p.name).filter(Boolean))].sort();
+    return sendJson(res, 200, {
+      players: playerNames,
+      online: [...pm.onlinePlayers],
+      dimensions: ['minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end'],
+      commands: [
+        'help', 'list', 'say', 'tell', 'msg', 'tp', 'teleport', 'gamemode', 'give', 'clear',
+        'effect', 'enchant', 'xp', 'experience', 'kill', 'kick', 'ban', 'pardon', 'banlist',
+        'op', 'deop', 'whitelist', 'time', 'weather', 'gamerule', 'difficulty', 'seed',
+        'setworldspawn', 'spawnpoint', 'save-all', 'save-on', 'save-off', 'stop', 'tps',
+        'locate', 'execute', 'summon', 'fill', 'setblock', 'title', 'advancement', 'data',
+      ],
+      gamerules: [
+        'keepInventory', 'doDaylightCycle', 'doWeatherCycle', 'doMobSpawning', 'mobGriefing',
+        'pvp', 'naturalRegeneration', 'doFireTick', 'doInsomnia', 'playersSleepingPercentage',
+        'showDeathMessages', 'announceAdvancements', 'fallDamage', 'fireDamage', 'drowningDamage',
+      ],
+    });
   }
 
   // ----- Storage limits & maintenance -----
@@ -1187,8 +1798,12 @@ async function handleApi(req, res, url) {
   if (pathname === '/api/modrinth/search' && method === 'GET') {
     const result = await modrinth.search({
       q: url.searchParams.get('q') || '',
+      type: url.searchParams.get('type') || 'mod',
       loader: url.searchParams.get('loader') || '',
       mc: url.searchParams.get('mc') || '',
+      categories: url.searchParams.get('categories') || '',
+      serverSide: url.searchParams.get('serverSide') || 'compatible',
+      environment: url.searchParams.get('environment') || '',
       sort: url.searchParams.get('sort') || 'relevance',
       limit: url.searchParams.get('limit') || '20',
       offset: url.searchParams.get('offset') || '0',
@@ -1201,9 +1816,80 @@ async function handleApi(req, res, url) {
     const result = await modrinth.listProjectVersions(
       projectVersionsMatch[1],
       url.searchParams.get('loader') || '',
-      url.searchParams.get('mc') || ''
+      url.searchParams.get('mc') || '',
+      url.searchParams.get('type') || 'mod'
     );
     return sendJson(res, 200, result);
+  }
+
+  if (pathname === '/api/modrinth/modpack/install' && method === 'POST') {
+    requireNoJob();
+    const body = await readJsonBody(req);
+    const projectId = String(body.projectId || '');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(projectId)) throw httpError(400, 'Invalid Modrinth project id');
+    const mode = body.mode === 'merge' ? 'merge' : 'clean';
+    const saveSnapshot = body.saveSnapshot !== false;
+    const job = startJob('modpack-install', 'Install Modrinth modpack', async (log) => {
+      // 1. Stage & download everything first while server stays running.
+      log('Staging modpack files before stopping the server…');
+      const staged = await modrinth.stageModpack(SERVER_DIR, {
+        projectId,
+        versionId: body.versionId ? String(body.versionId) : undefined,
+        loader: body.loader ? String(body.loader) : undefined,
+        mc: body.mc ? String(body.mc) : undefined,
+      }, log);
+
+      // 2. Always stop server before swapping files.
+      if (pm.isAlive()) {
+        log('Stopping Minecraft server before atomic swap…');
+        await pm.stop();
+      }
+
+      // 3. Optional pre-install software snapshot.
+      let safetySnapshot = null;
+      if (saveSnapshot) {
+        try {
+          log('Saving pre-modpack software snapshot…');
+          safetySnapshot = await performSnapshot({ label: `Before modpack ${staged.name}`, auto: true, log });
+        } catch (err) {
+          log(`Snapshot skipped: ${err.message}`, 'warn');
+        }
+      }
+
+      // 4. Atomic swap (clean or merge).
+      await modrinth.applyStagedModpack(SERVER_DIR, staged, { mode, log });
+
+      // 5. Install matching loader/version if detected.
+      if (staged.loader && staged.mcVersion) {
+        log(`Ensuring ${staged.loader} ${staged.mcVersion} is installed…`);
+        await versions.installVersion(SERVER_DIR, {
+          loader: staged.loader,
+          mcVersion: staged.mcVersion,
+          loaderVersion: staged.loaderVersion || undefined,
+          acceptEula: true,
+        }, log);
+      }
+
+      // 6. Start server back up.
+      log('Starting server with new modpack…');
+      let startError = null;
+      try {
+        await pm.start();
+      } catch (err) {
+        startError = err.message;
+        log(`Modpack installed, start failed: ${err.message}`, 'warn');
+      }
+      pm.activity(`Installed modpack "${staged.name}" (${mode}).`, 'success');
+      return {
+        name: staged.name,
+        mode,
+        files: staged.downloaded.length,
+        skippedClientOnly: staged.skippedClientOnly,
+        safetySnapshot: safetySnapshot ? safetySnapshot.id : null,
+        startError,
+      };
+    });
+    return sendJson(res, 202, { jobId: job.id, job: publicJob(job) });
   }
 
   if (pathname === '/api/modrinth/icon' && method === 'GET') {
@@ -1230,7 +1916,7 @@ async function handleApi(req, res, url) {
     if (limits.maxServerBytes > 0) {
       const usage = await storage.getStorageUsage(SERVER_DIR, DATA_DIR);
       if (usage.totalBytes >= limits.maxServerBytes) {
-        throw httpError(400, 'Server storage limit reached. Raise the limit or free up space before installing mods.');
+        pm.activity('Warning: installing mod while over the configured server disk limit.', 'warn');
       }
     }
     const job = startJob('mod-install', 'Install mod from Modrinth', async (log) => {
@@ -1242,6 +1928,7 @@ async function handleApi(req, res, url) {
           versionId: body.versionId ? String(body.versionId) : undefined,
           loader: body.loader ? String(body.loader) : undefined,
           mcVersion: body.mcVersion ? String(body.mcVersion) : undefined,
+          replaceFilename: body.replaceFilename ? String(body.replaceFilename) : undefined,
         },
         meta,
         log,
@@ -1297,17 +1984,31 @@ async function handleApi(req, res, url) {
       mcVersion,
       loaderVersion: body.loaderVersion ? String(body.loaderVersion) : undefined,
       build: body.build ? String(body.build) : undefined,
-      acceptEula: body.acceptEula === true,
-      stopServer: body.stopServer === true,
-      startAfter: body.startAfter === true,
+      acceptEula: body.acceptEula !== false,
+      stopServer: true, // Always stop before swapping server software
+      startAfter: body.startAfter !== false,
+      saveSnapshot: body.saveSnapshot !== false,
+      clearMods: body.clearMods === true,
     };
     const job = startJob('server-install', `Install ${loader} ${mcVersion}`, async (log) => {
-      if (pm.isAlive() && !options.stopServer) {
-        throw httpError(409, 'Server is running. Stop it or confirm stopServer before installing.');
-      }
+      // Mandatory staged flow: stop cleanly -> optional snapshot -> atomic install -> restart
       if (pm.isAlive()) {
-        log('Stopping Minecraft server before installation…');
+        log('Stopping Minecraft server before atomic install…');
         await pm.stop();
+      }
+      let safetySnapshot = null;
+      if (options.saveSnapshot) {
+        try {
+          const prev = await getInstallInfoSafe();
+          const prevTag = prev && prev.loader ? `${prev.loader}${prev.mcVersion ? ` ${prev.mcVersion}` : ''}` : 'previous';
+          log(`Saving snapshot of current server software (${prevTag})…`);
+          safetySnapshot = await performSnapshot({ label: `Before switching to ${loader} ${mcVersion} (${prevTag})`, auto: true, log });
+        } catch (err) {
+          log(`Could not save pre-switch snapshot: ${err.message}`, 'warn');
+        }
+      }
+      if (options.clearMods) {
+        await snapshots.clearModsDir(SERVER_DIR, log);
       }
       const meta = await versions.installVersion(SERVER_DIR, options, log);
       pm.activity(`Installed ${meta.loader} ${meta.mcVersion}.`, 'success');
@@ -1323,7 +2024,7 @@ async function handleApi(req, res, url) {
       } else {
         log('Installation complete. Start the server when you are ready.');
       }
-      return { meta, started: options.startAfter && !startError, startError };
+      return { meta, safetySnapshot: safetySnapshot ? safetySnapshot.id : null, started: options.startAfter && !startError, startError };
     });
     return sendJson(res, 202, { jobId: job.id, job: publicJob(job) });
   }
@@ -1400,13 +2101,20 @@ async function handleRequest(req, res) {
       return;
     }
     if (req.method === 'GET' || req.method === 'HEAD') {
+      if (await addons.serveStatic(req, res, pathname)) return;
       if (await serveStatic(req, res, pathname)) return;
     }
     sendText(res, 404, 'Not found');
   } catch (err) {
     if (res.writableEnded) return;
     if (err instanceof HttpError) {
-      return sendJson(res, err.status, { error: err.message });
+      const payload = { error: err.message };
+      if (err.fleetAuthRequired) payload.fleetAuthRequired = true;
+      return sendJson(res, err.status, payload);
+    }
+    if (err && err.name === 'PlayitApiError') {
+      const status = Number.isInteger(err.status) && err.status >= 400 && err.status <= 599 ? err.status : 502;
+      return sendJson(res, status, { error: err.message, code: err.code || 'PlayitError' });
     }
     if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
       return sendJson(res, 504, { error: 'Upstream request timed out' });
@@ -1436,7 +2144,13 @@ async function main() {
   // Accept the EULA automatically as soon as the panel boots so the server
   // never stalls on the confirmation prompt.
   await properties.ensureEula(SERVER_DIR).catch(() => {});
-  await playit.init();
+  addons = await loadAddons(ADDONS_DIR, {
+    serverDir: SERVER_DIR,
+    dataDir: DATA_DIR,
+    onActivity: (message, level) => pm.activity(message, level || 'info'),
+    isShuttingDown: () => shuttingDown,
+  });
+  await metrics.init().catch(() => {});
   const initialSettings = await storage.readPanelSettings(DATA_DIR);
   await rescheduleAutoBackups(initialSettings).catch(() => {});
   startAutoBackupLoop();
@@ -1479,26 +2193,18 @@ async function main() {
     }, 400);
   }
 
-  // Bring up the paired playit agent container again after a panel restart.
-  setTimeout(async () => {
-    if (shuttingDown) return;
-    try {
-      const state = await playit.getState();
-      if (!state.secretKey) return;
-      const settings = await storage.readPanelSettings(DATA_DIR);
-      if (!settings.playit.autoStartAgent) return;
-      const status = await playit.startAgent({ pull: settings.playit.pullImageOnStart });
-      if (status && status.running) console.log('[panel] Paired playit agent container is running.');
-    } catch (err) {
-      console.warn(`[panel] Playit agent auto-start skipped: ${err.message}`);
-      pm.activity(`Playit agent auto-start skipped: ${err.message}`, 'warn');
-    }
-  }, 1500);
+  // Let optional addons start background tasks after boot.
+  // Safe startup sweep: clean abandoned staging/tmp dirs older than 1h and cap caches.
+  // Asset extraction is strictly lazy on demand (zero idle CPU/RAM!).
+  storage.cleanTemp(DATA_DIR, 1).catch(() => {});
+  addons.onStart();
 
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[panel] Received ${signal}, shutting down…`);
+    metrics.stop();
+    await metrics.flush().catch(() => {});
     if (autoBackupTimer) {
       clearInterval(autoBackupTimer);
       autoBackupTimer = null;
@@ -1511,11 +2217,7 @@ async function main() {
       }
     }
     sseClients.clear();
-    try {
-      await playit.stopAgent();
-    } catch {
-      /* Docker may be unavailable or the agent may not exist */
-    }
+    await addons.onShutdown();
     try {
       await pm.stop(40000);
     } catch (err) {

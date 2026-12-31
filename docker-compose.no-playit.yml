@@ -1,0 +1,64 @@
+# Core Obsidian Panel build WITHOUT the optional Playit.gg addon.
+# Expose port 25565 (TCP + UDP) directly via router/firewall port forwarding.
+#
+# Run alongside or instead of docker-compose.yml:
+#   docker compose -f docker-compose.no-playit.yml up -d --build
+
+services:
+  minecraft-server:
+    image: obsidian-panel:no-playit
+    build:
+      context: .
+      args:
+        INSTALL_PLAYIT: "false"
+    container_name: ${PANEL_PAIR_ID:-minecraft-server-direct}
+    env_file:
+      - .env
+    environment:
+      DOCKER_HOST: ${PANEL_DOCKER_HOST:-tcp://docker-socket-proxy:2375}
+    ports:
+      - "${PANEL_HOST_PORT:-8082}:8080"
+      - "${MINECRAFT_HOST_PORT:-25567}:25565/tcp"
+      - "${MINECRAFT_HOST_PORT:-25567}:25565/udp"
+    volumes:
+      - ./Server-direct:/Server
+    networks:
+      - default
+      - mcpanel-docker-proxy
+    depends_on:
+      - docker-socket-proxy
+    labels:
+      mcpanel.pair: ${PANEL_PAIR_ID:-minecraft-server-direct}
+      mcpanel.server.name: ${PANEL_PAIR_ID:-minecraft-server-direct}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 90s
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: ${PANEL_PAIR_ID:-minecraft-server-direct}-docker-socket-proxy
+    environment:
+      CONTAINERS: 1
+      POST: 1
+      PING: 1
+      VERSION: 1
+      EVENTS: 0
+      EXEC: 0
+      NETWORKS: 0
+      VOLUMES: 0
+      BUILD: 0
+      AUTH: 0
+      SECRETS: 0
+      SYSTEM: 0
+      INFO: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - mcpanel-docker-proxy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  mcpanel-docker-proxy:
+    internal: true

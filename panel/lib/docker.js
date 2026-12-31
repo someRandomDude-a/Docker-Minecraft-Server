@@ -375,6 +375,304 @@ async function updateContainer(id, { memoryBytes, nanoCpus } = {}) {
   return true;
 }
 
+// ---------- Docker Network Helpers (shared Playit internal network) ----------
+
+// ---------- Dynamic CIDR / Subnet Helpers (zero hardcoded conflicts) ----------
+
+function ipToInt(ip) {
+  const parts = String(ip || '').trim().split('.');
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    out = ((out << 8) | n) >>> 0;
+  }
+  return out;
+}
+
+function intToIp(num) {
+  const n = num >>> 0;
+  return `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+}
+
+function parseCidr(raw) {
+  const m = String(raw || '').trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+  if (!m) return null;
+  const ip = ipToInt(m[1]);
+  const bits = Number(m[2]);
+  if (ip === null || bits < 8 || bits > 30) return null;
+  const mask = (0xffffffff << (32 - bits)) >>> 0;
+  const start = (ip & mask) >>> 0;
+  const size = Math.pow(2, 32 - bits);
+  const end = (start + size - 1) >>> 0;
+  return { cidr: `${intToIp(start)}/${bits}`, bits, mask, start, end, size };
+}
+
+function cidrOverlaps(a, b) {
+  return a.start <= b.end && b.start <= a.end;
+}
+
+function collectUsedCidrs(networks) {
+  const used = [];
+  for (const net of Array.isArray(networks) ? networks : []) {
+    const configs = net && net.IPAM && Array.isArray(net.IPAM.Config) ? net.IPAM.Config : [];
+    for (const cfg of configs) {
+      if (!cfg || !cfg.Subnet) continue;
+      const parsed = parseCidr(cfg.Subnet);
+      if (parsed) used.push(parsed);
+    }
+  }
+  return used;
+}
+
+function pickFreeSubnet(existingNetworks = []) {
+  const used = collectUsedCidrs(existingNetworks);
+  const isFree = (cand) => !used.some((u) => cidrOverlaps(u, cand));
+  // Candidate RFC1918 /24 ranges least likely to clash with home LANs / VPNs.
+  const ranges = [];
+  for (let b = 200; b <= 254; b++) ranges.push(`10.${b}.42.0/24`);
+  for (let b = 24; b <= 31; b++) {
+    for (let c = 42; c <= 200; c += 17) ranges.push(`172.${b}.${c}.0/24`);
+  }
+  for (let c = 180; c <= 250; c += 5) ranges.push(`192.168.${c}.0/24`);
+  for (const raw of ranges) {
+    const parsed = parseCidr(raw);
+    if (parsed && isFree(parsed)) {
+      return { subnet: parsed.cidr, gateway: intToIp((parsed.start + 1) >>> 0) };
+    }
+  }
+  // Fall back to null so Docker's own IPAM pool assigns an unused subnet.
+  return null;
+}
+
+function ipInSubnet(ipRaw, cidrRaw) {
+  const ip = ipToInt(ipRaw);
+  const net = parseCidr(cidrRaw);
+  if (ip === null || !net) return false;
+  return ip > net.start && ip < net.end;
+}
+
+function pickFreeIpInSubnet(cidrRaw, gatewayRaw, containersMap = {}) {
+  const net = parseCidr(cidrRaw);
+  if (!net) return null;
+  const used = new Set();
+  if (gatewayRaw) used.add(String(gatewayRaw).split('/')[0]);
+  for (const c of Object.values(containersMap || {})) {
+    if (c && c.IPv4Address) used.add(String(c.IPv4Address).split('/')[0]);
+  }
+  const first = (net.start + 10) >>> 0;
+  const last = Math.min((net.end - 5) >>> 0, (net.start + 245) >>> 0);
+  for (let n = first; n <= last; n++) {
+    const candidate = intToIp(n);
+    if (!used.has(candidate)) return candidate;
+  }
+  for (let n = (net.start + 2) >>> 0; n < net.end; n++) {
+    const candidate = intToIp(n);
+    if (!used.has(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function listNetworks() {
+  const res = await dockerRequest('GET', '/networks', { timeoutMs: 10000 });
+  if (res.status === 403 || res.status === 404) return null;
+  if (res.status !== 200) fail('list networks', res);
+  const data = parseBody(res);
+  return Array.isArray(data) ? data : [];
+}
+
+async function inspectNetwork(nameOrId) {
+  const ref = checkRef(nameOrId, 'network');
+  const res = await dockerRequest('GET', `/networks/${encodeURIComponent(ref)}`, { timeoutMs: 10000 });
+  if (res.status === 404) return { found: false, data: null };
+  if (res.status === 403) return { found: false, forbidden: true, data: null };
+  if (res.status !== 200) fail('inspect network', res);
+  return { found: true, data: parseBody(res) };
+}
+
+async function createNetwork(name, { internal = true, subnet = null, gateway = null, labels = {} } = {}) {
+  const ref = checkRef(name, 'network');
+  const body = {
+    Name: ref,
+    Driver: 'bridge',
+    Internal: Boolean(internal),
+    CheckDuplicate: true,
+    Labels: labels,
+  };
+  if (subnet) {
+    const cfg = { Subnet: subnet };
+    if (gateway) cfg.Gateway = gateway;
+    body.IPAM = { Driver: 'default', Config: [cfg] };
+  }
+  const res = await dockerRequest('POST', '/networks/create', { body, timeoutMs: 15000 });
+  if (res.status === 403) {
+    throw httpError(403, 'Docker socket proxy does not allow network management (set NETWORKS=1).');
+  }
+  if (res.status !== 201 && res.status !== 200) fail('create network', res);
+  const data = parseBody(res);
+  return data && data.Id ? data.Id : null;
+}
+
+async function ensureNetwork(name, opts = {}) {
+  const existing = await inspectNetwork(name);
+  if (existing.forbidden) return { available: false, id: null, data: null, subnet: null, gateway: null };
+  if (existing.found) {
+    const cfg = (existing.data && existing.data.IPAM && Array.isArray(existing.data.IPAM.Config) && existing.data.IPAM.Config[0]) || {};
+    return { available: true, id: existing.data.Id, data: existing.data, subnet: cfg.Subnet || null, gateway: cfg.Gateway || null };
+  }
+  // Dynamically pick an unused subnet by inspecting ALL existing Docker networks.
+  const allNets = (await listNetworks().catch(() => [])) || [];
+  let chosen = opts.subnet ? { subnet: opts.subnet, gateway: opts.gateway || null } : pickFreeSubnet(allNets);
+  let id = null;
+  try {
+    id = await createNetwork(name, {
+      internal: opts.internal !== false,
+      subnet: chosen ? chosen.subnet : null,
+      gateway: chosen ? chosen.gateway : null,
+      labels: opts.labels || {},
+    });
+  } catch (err) {
+    // Pool overlap / race fallback: let Docker auto-allocate a free subnet.
+    if (/overlap|pool|subnet|already exists/i.test(String(err.message || ''))) {
+      const retryExisting = await inspectNetwork(name).catch(() => ({ found: false }));
+      if (retryExisting.found) {
+        const cfg = (retryExisting.data && retryExisting.data.IPAM && Array.isArray(retryExisting.data.IPAM.Config) && retryExisting.data.IPAM.Config[0]) || {};
+        return { available: true, id: retryExisting.data.Id, data: retryExisting.data, subnet: cfg.Subnet || null, gateway: cfg.Gateway || null };
+      }
+      id = await createNetwork(name, { internal: opts.internal !== false, labels: opts.labels || {} });
+    } else {
+      throw err;
+    }
+  }
+  const created = await inspectNetwork(name);
+  const cfg = (created.data && created.data.IPAM && Array.isArray(created.data.IPAM.Config) && created.data.IPAM.Config[0]) || {};
+  return { available: true, id, data: created.data, subnet: cfg.Subnet || null, gateway: cfg.Gateway || null };
+}
+
+async function connectContainerToNetwork(networkRef, containerRef, { ipv4Address, aliases } = {}) {
+  const nRef = checkRef(networkRef, 'network');
+  const cRef = checkRef(containerRef, 'container');
+  const EndpointConfig = {};
+  if (ipv4Address) EndpointConfig.IPAMConfig = { IPv4Address: ipv4Address };
+  if (Array.isArray(aliases) && aliases.length) EndpointConfig.Aliases = aliases;
+  const res = await dockerRequest('POST', `/networks/${encodeURIComponent(nRef)}/connect`, {
+    body: { Container: cRef, EndpointConfig },
+    timeoutMs: 15000,
+  });
+  if (res.status === 403) {
+    throw httpError(403, 'Docker socket proxy does not allow network management (set NETWORKS=1).');
+  }
+  if (res.status !== 200 && res.status !== 204) fail('connect network', res);
+  return true;
+}
+
+async function disconnectContainerFromNetwork(networkRef, containerRef, force = false) {
+  const nRef = checkRef(networkRef, 'network');
+  const cRef = checkRef(containerRef, 'container');
+  const res = await dockerRequest('POST', `/networks/${encodeURIComponent(nRef)}/disconnect`, {
+    body: { Container: cRef, Force: Boolean(force) },
+    timeoutMs: 15000,
+  });
+  if (res.status === 404) return false;
+  if (res.status !== 200 && res.status !== 204) fail('disconnect network', res);
+  return true;
+}
+
+async function removeNetwork(nameOrId) {
+  const ref = checkRef(nameOrId, 'network');
+  const res = await dockerRequest('DELETE', `/networks/${encodeURIComponent(ref)}`, { timeoutMs: 15000 });
+  if (res.status === 404 || res.status === 403) return false;
+  if (res.status !== 204 && res.status !== 200) fail('remove network', res);
+  return true;
+}
+
+async function cleanupUnusedManagedNetworks() {
+  const nets = await listNetworks().catch(() => null);
+  if (!Array.isArray(nets)) return [];
+  const removed = [];
+  for (const n of nets) {
+    const labels = n && n.Labels;
+    if (!labels || labels['mcpanel.role'] !== 'playit-network') continue;
+    const insp = await inspectNetwork(n.Id).catch(() => ({ found: false }));
+    if (!insp.found || !insp.data) continue;
+    const members = (insp.data.Containers && typeof insp.data.Containers === 'object') ? Object.keys(insp.data.Containers) : [];
+    if (members.length === 0) {
+      const ok = await removeNetwork(n.Id).catch(() => false);
+      if (ok) removed.push(n.Name || n.Id.slice(0, 12));
+    }
+  }
+  return removed;
+}
+
+async function networksAvailable() {
+  try {
+    const res = await dockerRequest('GET', '/networks', { timeoutMs: 4000 });
+    return res.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Recreate an existing container with updated published host port bindings
+ * (Docker cannot change PortBindings on an existing container). Preserves
+ * image, env, mounts, labels, restart policy, networks, and static IPs.
+ */
+async function recreateContainerWithPorts(containerRef, portBindings, { exposedPorts } = {}) {
+  const ref = checkRef(containerRef);
+  const insp = await inspectContainer(ref);
+  if (!insp.found || !insp.data) throw httpError(404, 'Container not found');
+  const info = insp.data;
+  const name = String(info.Name || '').replace(/^\//, '');
+  const wasRunning = Boolean(info.State && info.State.Running);
+  const cfg = info.Config || {};
+  const hostCfg = { ...(info.HostConfig || {}) };
+  hostCfg.PortBindings = portBindings;
+  const newConfig = {
+    Image: cfg.Image,
+    Env: cfg.Env,
+    Cmd: cfg.Cmd,
+    Entrypoint: cfg.Entrypoint,
+    WorkingDir: cfg.WorkingDir,
+    User: cfg.User,
+    Labels: cfg.Labels,
+    ExposedPorts: exposedPorts || cfg.ExposedPorts || {},
+    Tty: cfg.Tty,
+    OpenStdin: cfg.OpenStdin,
+    StopSignal: cfg.StopSignal,
+    StopTimeout: cfg.StopTimeout,
+    HostConfig: hostCfg,
+  };
+  const networks = (info.NetworkSettings && info.NetworkSettings.Networks) || {};
+  const backupName = `${name}-recreate-${Date.now()}`;
+
+  if (wasRunning) await stopContainer(info.Id, 20);
+  // Rename old container as safety net before creating the replacement
+  const renRes = await dockerRequest('POST', `/containers/${encodeURIComponent(info.Id)}/rename?name=${encodeURIComponent(backupName)}`, { timeoutMs: 15000 });
+  if (renRes.status !== 204) fail('rename container', renRes);
+
+  let newId = null;
+  try {
+    newId = await createContainer(name, newConfig);
+    for (const [netName, netCfg] of Object.entries(networks)) {
+      if (netName === 'bridge' || netName === 'host' || netName === 'none') continue;
+      const ipv4 = netCfg && netCfg.IPAMConfig && netCfg.IPAMConfig.IPv4Address ? netCfg.IPAMConfig.IPv4Address : undefined;
+      await connectContainerToNetwork(netName, newId, { ipv4Address: ipv4 }).catch(() => {});
+    }
+    if (wasRunning) await startContainer(newId);
+    await removeContainer(info.Id, true).catch(() => {});
+    return { id: newId, name, wasRunning };
+  } catch (err) {
+    // Roll back: remove partial new container and restore original name + running state
+    if (newId) await removeContainer(newId, true).catch(() => {});
+    await dockerRequest('POST', `/containers/${encodeURIComponent(info.Id)}/rename?name=${encodeURIComponent(name)}`, { timeoutMs: 15000 }).catch(() => {});
+    if (wasRunning) await startContainer(info.Id).catch(() => {});
+    throw err;
+  }
+}
+
 module.exports = {
   DOCKER_ENDPOINT,
   DOCKER_SOCKET,
@@ -393,5 +691,19 @@ module.exports = {
   removeContainer,
   getContainerLogs,
   updateContainer,
+  listNetworks,
+  inspectNetwork,
+  createNetwork,
+  ensureNetwork,
+  connectContainerToNetwork,
+  disconnectContainerFromNetwork,
+  removeNetwork,
+  cleanupUnusedManagedNetworks,
+  networksAvailable,
+  recreateContainerWithPorts,
+  pickFreeSubnet,
+  pickFreeIpInSubnet,
+  ipInSubnet,
+  parseCidr,
   demuxDockerLogs,
 };

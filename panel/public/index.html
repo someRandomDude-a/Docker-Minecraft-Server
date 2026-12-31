@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#080b12">
-  <title>Obsidian Panel — Minecraft Server</title>
+  <title>Obsidian Panel — Minecraft Fleet Manager</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -21,19 +21,19 @@
           </span>
           <span class="brand-text">Obsidian<span>Panel</span></span>
         </div>
-        <h1>Your server.<br><em>Anywhere.</em></h1>
-        <p>Install mods from Modrinth, switch between Fabric, Forge, NeoForge, Paper and Vanilla, and watch your world tick — all from one sleek console.</p>
+        <h1>One panel.<br><em>Every server.</em></h1>
+        <p>Start, stop, monitor, and clean up your Minecraft servers from one simple hub. Add Playit tunnels as an optional addon, or just forward ports.</p>
         <ul class="showcase-points">
-          <li><span class="dot"></span> Live console &amp; performance telemetry</li>
-          <li><span class="dot"></span> One-click Modrinth installs with dependencies</li>
-          <li><span class="dot"></span> Version &amp; loader installer built in</li>
+          <li><span class="dot"></span> Live fleet stats, player counts &amp; clean container shutdown</li>
+          <li><span class="dot"></span> Minecraft-style inventory, advancements &amp; stats</li>
+          <li><span class="dot"></span> Separate snapshots, backups &amp; optional Playit addon</li>
         </ul>
       </div>
       <div class="login-card glass">
         <div class="login-card-head">
           <div class="eyebrow"><span class="pulse-dot"></span> Secure access</div>
-          <h2>Welcome back</h2>
-          <p>Sign in to manage your Minecraft server.</p>
+          <h2>Sign in</h2>
+          <p>Enter your panel credentials.</p>
         </div>
         <form id="login-form" autocomplete="on" novalidate>
           <label class="field">
@@ -48,32 +48,50 @@
             </div>
           </label>
           <div id="login-error" class="form-error hidden" role="alert"></div>
-          <button id="login-submit" type="submit" class="btn btn-primary btn-lg btn-block">
-            <span>Sign in</span>
-          </button>
+          <button id="login-submit" type="submit" class="btn btn-primary btn-lg btn-block"><span>Sign in</span></button>
         </form>
-        <p class="login-foot">Sessions are signed, HTTP-only, and rate-limited.</p>
+        <p class="login-foot">Sessions are HTTP-only, signed, and rate-limited.</p>
       </div>
     </div>
   </div>
 
   <div id="app" class="app hidden">
-    <aside class="sidebar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" fill="none"><path d="M16 2.5 28 9.4v13.2L16 29.5 4 22.6V9.4L16 2.5Z" stroke="currentColor" stroke-width="1.8"/><path d="M4.4 9.6 16 16.4l11.6-6.8M16 16.4v12.8" stroke="currentColor" stroke-width="1.8"/><path d="m10 6.1 12 6.9" stroke="currentColor" stroke-width="1.8"/></svg>
-        </span>
-        <span class="brand-text">Obsidian<span>Panel</span></span>
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none"><path d="M16 2.5 28 9.4v13.2L16 29.5 4 22.6V9.4L16 2.5Z" stroke="currentColor" stroke-width="1.8"/><path d="M4.4 9.6 16 16.4l11.6-6.8M16 16.4v12.8" stroke="currentColor" stroke-width="1.8"/><path d="m10 6.1 12 6.9" stroke="currentColor" stroke-width="1.8"/></svg>
+          </span>
+          <span class="brand-text">Obsidian<span>Panel</span></span>
+        </div>
+        <span id="panel-ver-badge" class="ver-pill">v3.2</span>
+      </div>
+      <div class="sidebar-switcher">
+        <div class="switcher-top">
+          <label class="switcher-label" for="fleet-server-select">Active server</label>
+          <span id="fleet-conn-pill" class="conn-mini local">Local</span>
+        </div>
+        <div class="switcher-wrap">
+          <span id="fleet-server-dot" class="status-dot state-stopped"></span>
+          <select id="fleet-server-select" class="select select-sm switcher-select" aria-label="Select server to manage"></select>
+        </div>
+        <div id="fleet-server-meta" class="switcher-meta">Ready</div>
       </div>
       <nav id="nav" class="nav" aria-label="Main navigation">
-        <button class="nav-item active" data-view="overview" type="button"><span class="nav-icon" data-icon="overview"></span><span>Overview</span></button>
+        <div class="nav-group-label">Fleet</div>
+        <button class="nav-item active" data-view="servers" type="button"><span class="nav-icon" data-icon="servers"></span><span>Fleet</span></button>
+
+        <div id="nav-server-label" class="nav-group-label">Server</div>
+        <button class="nav-item" data-view="overview" type="button"><span class="nav-icon" data-icon="overview"></span><span>Overview</span></button>
         <button class="nav-item" data-view="console" type="button"><span class="nav-icon" data-icon="console"></span><span>Console</span></button>
-        <button class="nav-item" data-view="mods" type="button"><span class="nav-icon" data-icon="mods"></span><span>Mods</span></button>
-        <button class="nav-item" data-view="version" type="button"><span class="nav-icon" data-icon="version"></span><span>Version</span></button>
-        <button class="nav-item" data-view="config" type="button"><span class="nav-icon" data-icon="config"></span><span>Configuration</span></button>
         <button class="nav-item" data-view="players" type="button"><span class="nav-icon" data-icon="players"></span><span>Players</span></button>
-        <button class="nav-item" data-view="network" type="button"><span class="nav-icon" data-icon="network"></span><span>Network</span></button>
+        <button class="nav-item" data-view="mods" type="button"><span class="nav-icon" data-icon="mods"></span><span>Mods</span></button>
+        <button class="nav-item" data-view="files" type="button"><span class="nav-icon" data-icon="edit"></span><span>Files</span></button>
+        <button class="nav-item" data-view="version" type="button"><span class="nav-icon" data-icon="version"></span><span>Versions</span></button>
         <button class="nav-item" data-view="backups" type="button"><span class="nav-icon" data-icon="backups"></span><span>Backups</span></button>
+        <button class="nav-item" data-view="network" type="button"><span class="nav-icon" data-icon="network"></span><span>Network</span></button>
+        <button class="nav-item" data-view="settings" type="button"><span class="nav-icon" data-icon="config"></span><span>Settings</span></button>
       </nav>
       <div class="sidebar-foot">
         <div class="conn-state" id="conn-state"><span class="pulse-dot"></span><span id="conn-text">Connecting…</span></div>
@@ -83,9 +101,15 @@
 
     <div class="main">
       <header class="topbar">
-        <div class="topbar-title">
-          <h1 id="view-title">Overview</h1>
-          <p id="view-subtitle">Your server at a glance</p>
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" class="icon-btn mobile-only" type="button" aria-label="Open menu">☰</button>
+          <div class="topbar-title">
+            <div class="topbar-heading-row">
+              <h1 id="view-title">Fleet</h1>
+              <span id="active-server-pill" class="badge badge-info hidden">—</span>
+            </div>
+            <p id="view-subtitle">Manage all your Minecraft servers in one place</p>
+          </div>
         </div>
         <div class="topbar-actions">
           <div id="global-status" class="status-pill state-stopped"><span class="status-dot"></span><span id="global-status-text">Stopped</span></div>
@@ -96,12 +120,42 @@
       </header>
 
       <main class="content">
+        <div id="fleet-auth-gate" class="fleet-auth-gate glass hidden">
+          <div class="fleet-auth-inner">
+            <span class="empty-icon" data-icon="shield"></span>
+            <h3 id="fleet-auth-title">Connect to server</h3>
+            <p id="fleet-auth-sub">Enter this server’s panel password to manage it here.</p>
+            <div id="fleet-auth-meta" class="fleet-auth-meta hidden"></div>
+            <form id="fleet-auth-form" class="fleet-auth-form" autocomplete="off">
+              <label class="field"><span>Username</span><input id="fleet-auth-user" class="input" type="text" value="admin" required></label>
+              <label class="field"><span>Password</span><input id="fleet-auth-pass" class="input" type="password" placeholder="Panel password" required></label>
+              <div id="fleet-auth-error" class="form-error hidden"></div>
+              <div class="inline-actions fleet-auth-actions">
+                <button id="fleet-auth-submit" class="btn btn-primary" type="submit">Connect</button>
+                <a id="fleet-auth-open" class="btn btn-secondary hidden" target="_blank" rel="noopener noreferrer">Open directly</a>
+                <button id="fleet-auth-back" class="btn btn-ghost" type="button">Back to Fleet</button>
+              </div>
+            </form>
+            <p class="fleet-auth-tip">Tip: set the same <code>PANEL_FLEET_KEY</code> on servers to connect automatically.</p>
+          </div>
+        </div>
+        <div id="fleet-offline-gate" class="fleet-auth-gate glass hidden">
+          <div class="fleet-auth-inner">
+            <span class="empty-icon" data-icon="stop"></span>
+            <h3 id="fleet-offline-title">Server container is stopped</h3>
+            <p id="fleet-offline-sub">Start the container to access console, players, mods, and settings.</p>
+            <div class="inline-actions fleet-auth-actions">
+              <button id="fleet-offline-start" class="btn btn-success" type="button"><span class="btn-icon" data-icon="play"></span><span>Start container</span></button>
+              <button id="fleet-offline-back" class="btn btn-ghost" type="button">Back to Fleet</button>
+            </div>
+          </div>
+        </div>
         <div id="job-panel" class="job-panel glass hidden">
           <div class="job-head">
             <div class="job-title-wrap">
               <span id="job-spinner" class="spinner"></span>
               <div>
-                <div id="job-title" class="job-title">Installing…</div>
+                <div id="job-title" class="job-title">Working…</div>
                 <div id="job-message" class="job-message">Starting…</div>
               </div>
             </div>
@@ -118,17 +172,17 @@
         <section id="view-overview" class="view">
           <div class="hero glass">
             <div class="hero-main">
-              <div class="eyebrow"><span id="hero-dot" class="status-dot state-stopped"></span> Minecraft server</div>
+              <div class="eyebrow"><span id="hero-dot" class="status-dot state-stopped"></span> Current server</div>
               <div class="hero-state-row">
                 <h2 id="ov-state">Stopped</h2>
                 <span id="ov-loader-badge" class="badge badge-muted">—</span>
               </div>
               <p id="ov-subline" class="hero-sub">The server is offline.</p>
               <div class="hero-meta">
-                <div class="meta-chip"><span class="meta-label">Address</span><span id="ov-address" class="meta-value">—</span></div>
-                <div class="meta-chip"><span class="meta-label">Version</span><span id="ov-version" class="meta-value">—</span></div>
+                <div class="meta-chip is-link" id="ov-chip-address" role="button" tabindex="0" title="Open Network settings"><span class="meta-label">Address</span><span id="ov-address" class="meta-value">—</span></div>
+                <div class="meta-chip is-link" id="ov-chip-version" role="button" tabindex="0" title="Switch loader or version"><span class="meta-label">Version</span><span id="ov-version" class="meta-value">—</span></div>
                 <div class="meta-chip"><span class="meta-label">Uptime</span><span id="ov-uptime" class="meta-value">—</span></div>
-                <div class="meta-chip"><span class="meta-label">TPS</span><span id="ov-tps" class="meta-value">—</span></div>
+                <div class="meta-chip is-link" id="ov-chip-tps" role="button" tabindex="0" title="Open Console"><span class="meta-label">TPS</span><span id="ov-tps" class="meta-value">—</span></div>
               </div>
             </div>
             <div class="hero-orbit" aria-hidden="true">
@@ -139,32 +193,34 @@
           </div>
 
           <div class="metrics-grid">
-            <div class="metric glass">
+            <div class="metric glass is-link" id="ov-card-players" role="button" tabindex="0" title="Open Players (click edit icon to change max players)">
               <div class="metric-head"><span class="metric-label">Players online</span><span class="metric-icon" data-icon="players"></span></div>
               <div class="metric-value"><span id="ov-players">0</span><span id="ov-max-players" class="metric-dim">/ 20</span></div>
-              <div class="metric-sub" id="ov-players-sub">No one is playing right now</div>
+              <div class="metric-sub" id="ov-players-sub">Empty · click to manage</div>
             </div>
-            <div class="metric glass">
+            <div class="metric glass is-link" id="ov-card-memory" role="button" tabindex="0" title="Click to configure memory limit & JVM RAM">
               <div class="metric-head"><span class="metric-label">Memory</span><span class="metric-icon" data-icon="memory"></span></div>
               <div class="metric-value"><span id="ov-mem-used">—</span><span id="ov-mem-total" class="metric-dim">—</span></div>
               <div class="bar"><div id="ov-mem-bar" class="bar-fill bar-emerald" style="width:0%"></div></div>
             </div>
-            <div class="metric glass">
+            <div class="metric glass is-link" id="ov-card-cpu" role="button" tabindex="0" title="Open live Console">
               <div class="metric-head"><span class="metric-label">CPU</span><span class="metric-icon" data-icon="cpu"></span></div>
               <div class="metric-value"><span id="ov-cpu">0%</span><span id="ov-cpu-cores" class="metric-dim"></span></div>
               <div class="bar"><div id="ov-cpu-bar" class="bar-fill bar-violet" style="width:0%"></div></div>
             </div>
-            <div class="metric glass">
+            <div class="metric glass is-link" id="ov-card-disk" role="button" tabindex="0" title="Open Storage & Disk Limit settings">
               <div class="metric-head"><span class="metric-label">Disk</span><span class="metric-icon" data-icon="disk"></span></div>
               <div class="metric-value"><span id="ov-disk-used">—</span><span id="ov-disk-total" class="metric-dim">—</span></div>
               <div class="bar"><div id="ov-disk-bar" class="bar-fill bar-cyan" style="width:0%"></div></div>
             </div>
           </div>
 
+          <div id="ov-charts" class="charts-grid"></div>
+
           <div class="two-col">
             <div class="card glass">
               <div class="card-head">
-                <div><h3>Live console</h3><p>Latest server output</p></div>
+                <div><h3>Live console</h3><p>Latest output</p></div>
                 <button class="btn btn-ghost btn-sm" type="button" data-goto="console">Open console</button>
               </div>
               <div id="ov-console-mini" class="mini-console"></div>
@@ -172,17 +228,57 @@
             <div class="stack">
               <div class="card glass">
                 <div class="card-head">
-                  <div><h3>Players</h3><p id="ov-players-caption">Currently online</p></div>
+                  <div><h3>Players</h3><p id="ov-players-caption">Online now</p></div>
                   <button class="btn btn-ghost btn-sm" type="button" data-goto="players">Manage</button>
                 </div>
                 <div id="ov-player-list" class="player-chips"></div>
               </div>
               <div class="card glass">
                 <div class="card-head">
-                  <div><h3>Activity</h3><p>Recent panel events</p></div>
+                  <div><h3>Activity</h3><p>Recent events</p></div>
                 </div>
                 <div id="ov-activity" class="activity-list"></div>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Servers / Fleet -->
+        <section id="view-servers" class="view hidden">
+          <div id="fleet-stats" class="metrics-grid"></div>
+          <div id="fleet-capacity-card" class="card glass hidden">
+            <div class="card-head compact">
+              <div><h3>Player capacity</h3><p id="fleet-capacity-sub">Across all online servers</p></div>
+              <span id="fleet-capacity-pct" class="badge badge-info">0%</span>
+            </div>
+            <div class="bar bar-lg"><div id="fleet-capacity-bar" class="bar-fill bar-emerald" style="width:0%"></div></div>
+            <div id="fleet-capacity-legend" class="fleet-legend"></div>
+          </div>
+          <div id="fleet-orphans-card" class="card glass orphan-banner hidden">
+            <div class="card-head compact">
+              <div><h3>Leftover helper containers</h3><p>Playit or helper containers whose server is stopped or removed</p></div>
+              <button id="fleet-cleanup-btn" class="btn btn-danger-soft btn-sm" type="button"><span class="btn-icon" data-icon="trash"></span><span>Clean up</span></button>
+            </div>
+            <div id="fleet-orphans-list" class="orphan-chips"></div>
+          </div>
+          <div class="card glass">
+            <div class="card-head">
+              <div><h3>Servers</h3><p>Start, stop, or manage any Minecraft server on this host</p></div>
+              <div class="inline-actions" style="margin-top:0">
+                <span id="servers-count-badge" class="badge badge-muted">Loading</span>
+                <button id="servers-stop-others" class="btn btn-secondary btn-sm hidden" type="button"><span class="btn-icon" data-icon="stop"></span><span>Stop other servers</span></button>
+                <button id="servers-refresh" class="btn btn-ghost btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
+              </div>
+            </div>
+            <div id="servers-warning" class="notice notice-warn hidden">
+              <span class="notice-icon" data-icon="warning"></span>
+              <div><strong>Docker unavailable</strong><p id="servers-warning-text"></p></div>
+            </div>
+            <div id="servers-list" class="server-grid"></div>
+            <div id="servers-empty" class="empty-state hidden">
+              <span class="empty-icon" data-icon="servers"></span>
+              <h3>No server containers found</h3>
+              <p>Start a container with label <code>mcpanel.pair</code> to manage it here.</p>
             </div>
           </div>
         </section>
@@ -192,26 +288,61 @@
           <div class="console-shell glass">
             <div class="console-toolbar">
               <div class="console-toolbar-left">
-                <span class="badge badge-live"><span class="pulse-dot"></span> Live output</span>
-                <input id="console-filter" class="input input-sm" type="search" placeholder="Filter log lines…" spellcheck="false">
+                <span class="badge badge-live"><span class="pulse-dot"></span> Live</span>
+                <input id="console-filter" class="input input-sm" type="search" placeholder="Filter logs…" spellcheck="false">
               </div>
               <div class="console-toolbar-right">
                 <label class="check-inline"><input id="console-autoscroll" type="checkbox" checked><span>Auto-scroll</span></label>
-                <button id="console-clear" class="btn btn-ghost btn-sm" type="button">Clear view</button>
+                <button id="console-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
               </div>
             </div>
             <div id="console-output" class="console-output" tabindex="0" aria-label="Server console output"></div>
-            <div class="console-quick">
-              <button class="chip-btn" type="button" data-cmd="list">list</button>
-              <button class="chip-btn" type="button" data-cmd="save-all flush">save-all</button>
-              <button class="chip-btn" type="button" data-cmd="whitelist list">whitelist list</button>
-              <button class="chip-btn" type="button" data-cmd="help">help</button>
+            <div class="console-input-wrap">
+              <div id="console-autocomplete" class="console-autocomplete hidden" role="listbox" aria-label="Command suggestions"></div>
+              <form id="console-form" class="console-input-row" autocomplete="off">
+                <span class="console-prompt">›</span>
+                <input id="console-input" class="console-input" type="text" placeholder="Type a command… (Tab to autocomplete, ↑↓ history)" spellcheck="false" maxlength="1000" autocomplete="off">
+                <button id="console-send" class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="send"></span><span>Send</span></button>
+              </form>
             </div>
-            <form id="console-form" class="console-input-row" autocomplete="off">
-              <span class="console-prompt">›</span>
-              <input id="console-input" class="console-input" type="text" placeholder="Type a server command and press Enter…" spellcheck="false" maxlength="1000" autocomplete="off">
-              <button id="console-send" class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="send"></span><span>Send</span></button>
-            </form>
+          </div>
+        </section>
+
+        <!-- Players -->
+        <section id="view-players" class="view hidden">
+          <div class="card glass players-directory-card">
+            <div class="card-head compact">
+              <div><h3>Players</h3><p id="players-directory-sub">Click a player to inspect inventory, advancements, stats, and controls</p></div>
+              <div class="inline-actions" style="margin-top:0">
+                <div class="mc-switch-group" role="group" aria-label="Whitelist">
+                  <span class="mc-switch-label">Whitelist</span>
+                  <button id="wl-btn-on" class="mc-switch-opt is-on" type="button" data-player-action="whitelist-on">ON</button>
+                  <button id="wl-btn-off" class="mc-switch-opt is-off" type="button" data-player-action="whitelist-off">OFF</button>
+                </div>
+                <button class="btn btn-secondary btn-sm" type="button" data-player-action="save-all">Save</button>
+                <button id="players-refresh" class="btn btn-ghost btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
+              </div>
+            </div>
+            <div id="players-directory" class="player-cards"></div>
+            <div id="players-empty" class="empty-state hidden">
+              <span class="empty-icon" data-icon="players"></span>
+              <h3>No players yet</h3>
+              <p>Players appear once they join or are whitelisted.</p>
+            </div>
+          </div>
+          <div class="three-col">
+            <div class="card glass">
+              <div class="card-head compact"><div><h3>Whitelist</h3><p id="whitelist-count">0</p></div></div>
+              <div id="players-whitelist" class="player-list compact"></div>
+            </div>
+            <div class="card glass">
+              <div class="card-head compact"><div><h3>Operators</h3><p id="ops-count">0</p></div></div>
+              <div id="players-ops" class="player-list compact"></div>
+            </div>
+            <div class="card glass">
+              <div class="card-head compact"><div><h3>Banned</h3><p id="bans-count">0</p></div></div>
+              <div id="players-banned" class="player-list compact"></div>
+            </div>
           </div>
         </section>
 
@@ -220,9 +351,9 @@
           <div id="mods-unsupported" class="notice notice-warn hidden">
             <span class="notice-icon" data-icon="warning"></span>
             <div>
-              <strong>Mod management needs a mod loader</strong>
-              <p id="mods-unsupported-text">Install Fabric, Forge, NeoForge or Quilt from the Version tab to browse and install mods from Modrinth.</p>
-              <button class="btn btn-secondary btn-sm" type="button" data-goto="version">Install a loader</button>
+              <strong>Needs a mod loader</strong>
+              <p id="mods-unsupported-text">Install Fabric, Forge, NeoForge or Quilt to manage mods.</p>
+              <button class="btn btn-secondary btn-sm" type="button" data-goto="version">Open Versions</button>
             </div>
           </div>
           <div class="section-toolbar">
@@ -232,26 +363,44 @@
             </div>
             <div id="mods-context" class="context-badges"></div>
           </div>
-
           <div id="mods-pane-browse" class="mods-pane">
             <form id="mod-search-form" class="search-bar glass" autocomplete="off">
               <span class="search-icon" data-icon="search"></span>
-              <input id="mod-search-input" class="search-input" type="search" placeholder="Search thousands of mods on Modrinth…" spellcheck="false" maxlength="120">
-              <select id="mod-sort" class="select select-sm" title="Sort results">
+              <input id="mod-search-input" class="search-input" type="search" placeholder="Search Modrinth…" spellcheck="false" maxlength="120">
+              <select id="mod-type" class="select select-sm" aria-label="Project type">
+                <option value="mod">Mods</option>
+                <option value="modpack">Modpacks</option>
+              </select>
+              <select id="mod-category" class="select select-sm" aria-label="Category">
+                <option value="">All categories</option>
+                <option value="optimization">Optimization</option>
+                <option value="utility">Utility</option>
+                <option value="technology">Technology</option>
+                <option value="magic">Magic</option>
+                <option value="adventure">Adventure</option>
+                <option value="worldgen">Worldgen</option>
+                <option value="storage">Storage</option>
+                <option value="library">Library</option>
+                <option value="mobs">Mobs</option>
+                <option value="food">Food</option>
+                <option value="decoration">Decoration</option>
+                <option value="management">Management</option>
+              </select>
+              <select id="mod-sort" class="select select-sm">
                 <option value="relevance">Relevance</option>
                 <option value="downloads">Downloads</option>
                 <option value="follows">Followers</option>
                 <option value="newest">Newest</option>
-                <option value="updated">Recently updated</option>
+                <option value="updated">Updated</option>
               </select>
-              <select id="mod-loader" class="select select-sm" title="Mod loader"></select>
-              <input id="mod-mc" class="input input-sm input-mc" type="text" placeholder="MC version" spellcheck="false" title="Minecraft version filter">
+              <select id="mod-loader" class="select select-sm"></select>
+              <select id="mod-mc" class="select select-sm select-mc" aria-label="Minecraft version"></select>
               <button class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="search"></span><span>Search</span></button>
             </form>
             <div class="results-head">
-              <div id="mod-results-info" class="results-info">Search Modrinth for your next favourite mod.</div>
+              <div id="mod-results-info" class="results-info">Always filtered for server compatibility.</div>
               <div class="pager">
-                <button id="mod-prev" class="btn btn-ghost btn-sm" type="button" disabled>Previous</button>
+                <button id="mod-prev" class="btn btn-ghost btn-sm" type="button" disabled>Prev</button>
                 <span id="mod-page-info" class="page-info">—</span>
                 <button id="mod-next" class="btn btn-ghost btn-sm" type="button" disabled>Next</button>
               </div>
@@ -260,41 +409,79 @@
             <div id="mod-results-empty" class="empty-state hidden">
               <span class="empty-icon" data-icon="search"></span>
               <h3>No mods found</h3>
-              <p>Try a different search term or loosen your version filter.</p>
+              <p>Try another search or version filter.</p>
             </div>
           </div>
-
           <div id="mods-pane-installed" class="mods-pane hidden">
             <div class="section-toolbar inner">
-              <div id="mods-restart-note" class="restart-note hidden"><span class="notice-icon" data-icon="restart"></span> Restart the server to load mod changes.</div>
+              <div id="mods-restart-note" class="restart-note hidden"><span class="notice-icon" data-icon="restart"></span> Restart to apply mod changes.</div>
               <button id="mods-check-updates" class="btn btn-secondary btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Check updates</span></button>
               <button id="mods-update-all" class="btn btn-primary btn-sm hidden" type="button"><span class="btn-icon" data-icon="download"></span><span id="mods-update-all-label">Update all</span></button>
-              <button id="mods-refresh" class="btn btn-secondary btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
+              <button id="mods-refresh" class="btn btn-ghost btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
             </div>
             <div id="mods-installed-list" class="installed-list"></div>
             <div id="mods-installed-empty" class="empty-state hidden">
               <span class="empty-icon" data-icon="mods"></span>
-              <h3>No mods installed yet</h3>
-              <p>Head to Browse Modrinth to grab your first mod.</p>
-              <button class="btn btn-primary btn-sm" type="button" id="mods-empty-browse-btn">Browse mods</button>
+              <h3>No mods installed</h3>
+              <button class="btn btn-primary btn-sm" type="button" id="mods-empty-browse-btn">Browse Modrinth</button>
             </div>
           </div>
         </section>
 
-        <!-- Version -->
+        <!-- Files / Config Code Editor -->
+        <section id="view-files" class="view hidden">
+          <div class="card glass files-shell">
+            <aside class="files-sidebar">
+              <div class="files-side-head">
+                <span id="files-cur-path">/</span>
+                <button id="files-refresh" class="icon-btn" type="button" title="Refresh files" data-icon="refresh"></button>
+              </div>
+              <input id="files-filter" class="input input-sm" type="search" placeholder="Filter…" spellcheck="false">
+              <div id="files-tree" class="files-tree"></div>
+              <div class="files-policy">Whitelisted config files only · No arbitrary uploads</div>
+            </aside>
+            <div class="files-editor-col">
+              <div class="files-toolbar">
+                <div class="files-tab-info">
+                  <span id="files-active-name">Select a config file</span>
+                  <span id="files-dirty-dot" class="dirty-dot hidden" title="Unsaved changes">●</span>
+                  <span id="files-lang-badge" class="badge badge-muted hidden">text</span>
+                </div>
+                <div class="inline-actions" style="margin:0">
+                  <button id="files-format-btn" class="btn btn-ghost btn-sm hidden" type="button">Format</button>
+                  <button id="files-revert-btn" class="btn btn-ghost btn-sm hidden" type="button">Revert</button>
+                  <button id="files-save-btn" class="btn btn-primary btn-sm hidden" type="button"><span class="btn-icon" data-icon="check"></span><span>Save</span></button>
+                </div>
+              </div>
+              <div id="files-error-bar" class="files-error-bar hidden"></div>
+              <div id="files-editor-wrap" class="files-editor-wrap hidden">
+                <div id="files-gutter" class="files-gutter" aria-hidden="true">1</div>
+                <div class="files-code-stage">
+                  <pre id="files-highlight" class="files-highlight" aria-hidden="true"></pre>
+                  <textarea id="files-textarea" class="files-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+                </div>
+              </div>
+              <div id="files-empty" class="empty-state">
+                <span class="empty-icon" data-icon="edit"></span>
+                <h3>Edit server &amp; mod configs</h3>
+                <p>Select any <code>.json</code>, <code>.yaml</code>, <code>.toml</code>, <code>.properties</code>, <code>.cfg</code>, <code>.ini</code>, or <code>.snbt</code> file to edit with syntax highlighting.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Versions & Snapshots -->
         <section id="view-version" class="view hidden">
           <div class="two-col version-layout">
             <div class="card glass" id="version-current-card">
               <div class="card-head">
-                <div><h3>Current installation</h3><p>What the server launches with</p></div>
+                <div><h3>Current setup</h3><p>Active loader &amp; version</p></div>
                 <span id="ver-current-inferred" class="badge badge-muted hidden">Detected</span>
               </div>
               <div id="version-current" class="version-current"></div>
             </div>
             <div class="card glass">
-              <div class="card-head">
-                <div><h3>Install a version</h3><p>Switch loader or Minecraft version</p></div>
-              </div>
+              <div class="card-head"><div><h3>Switch server software</h3><p>Change loader or Minecraft version</p></div></div>
               <div class="loader-tabs" id="loader-tabs" role="tablist">
                 <button class="loader-tab active" type="button" data-loader="fabric">Fabric</button>
                 <button class="loader-tab" type="button" data-loader="forge">Forge</button>
@@ -304,244 +491,160 @@
               </div>
               <p id="ver-loader-desc" class="loader-desc"></p>
               <div class="form-grid">
-                <label class="field">
-                  <span>Minecraft version</span>
-                  <select id="ver-mc" class="select"></select>
-                </label>
-                <label class="field" id="ver-loader-version-field">
-                  <span id="ver-loader-version-label">Loader version</span>
-                  <select id="ver-loader-version" class="select"></select>
-                </label>
+                <label class="field"><span>Minecraft version</span><select id="ver-mc" class="select"></select></label>
+                <label class="field" id="ver-loader-version-field"><span id="ver-loader-version-label">Loader version</span><select id="ver-loader-version" class="select"></select></label>
               </div>
               <div id="ver-options-status" class="inline-status hidden"></div>
-              <label class="check-inline subtle"><input id="ver-show-snapshots" type="checkbox"><span>Show snapshots &amp; pre-releases</span></label>
+              <label class="check-inline subtle"><input id="ver-show-snapshots" type="checkbox"><span>Show snapshots</span></label>
               <div class="option-checks">
-                <label class="check-inline"><input id="ver-stop" type="checkbox" checked><span>Stop the server if it is running</span></label>
-                <label class="check-inline"><input id="ver-start-after" type="checkbox"><span>Start the server after installation</span></label>
+                <label class="check-inline"><input id="ver-save-snapshot" type="checkbox" checked><span>Save a software snapshot first</span></label>
+                <label class="check-inline hidden" id="ver-clear-mods-wrap"><input id="ver-clear-mods" type="checkbox"><span>Clear old <code>mods/</code> when switching loaders</span></label>
+                <label class="check-inline"><input id="ver-start-after" type="checkbox" checked><span>Start automatically after swap</span></label>
+                <span class="inline-hint" style="margin:0">Server always stops safely before swapping files (downloads are staged first).</span>
               </div>
-              <p class="inline-hint">The <a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener noreferrer">Minecraft EULA</a> is accepted automatically by the panel (eula=true).</p>
               <div class="install-foot">
-                <div class="install-warning"><span class="notice-icon" data-icon="warning"></span><span>Your world, mods and configs are kept. Changing Minecraft versions can break worlds/modpacks — back up first.</span></div>
+                <div class="install-warning"><span class="notice-icon" data-icon="warning"></span><span>Worlds are never overwritten. Keep a snapshot to roll back software anytime.</span></div>
                 <button id="ver-install-btn" class="btn btn-primary btn-lg" type="button"><span class="btn-icon" data-icon="download"></span><span id="ver-install-label">Install Fabric</span></button>
               </div>
             </div>
           </div>
-          <div class="card glass info-card">
-            <div class="card-head"><div><h3>How installation works</h3><p>Safe, verified downloads from official sources</p></div></div>
-            <div class="info-steps">
-              <div class="info-step"><span class="step-num">1</span><div><strong>Backup launch files</strong><p>Previous launcher files are snapshotted in <code>.panel/backups</code> (last 5 kept).</p></div></div>
-              <div class="info-step"><span class="step-num">2</span><div><strong>Download &amp; verify</strong><p>Vanilla and Paper verify checksums; Fabric and Forge come over HTTPS from their official meta/maven endpoints.</p></div></div>
-              <div class="info-step"><span class="step-num">3</span><div><strong>Install &amp; launch</strong><p>Forge/NeoForge run their official installers. The launch command is written to <code>.panel/launch.args</code> for the supervisor.</p></div></div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Configuration -->
-        <section id="view-config" class="view hidden">
-          <div class="card glass">
-            <div class="card-head cfg-head">
-              <div>
-                <h3>Server configuration</h3>
-                <p>Edit <code>server.properties</code> with descriptions, validation and category filters. Changes apply after a restart.</p>
-              </div>
-              <div class="cfg-actions">
-                <input id="cfg-filter" class="input input-sm" type="search" placeholder="Filter settings…" spellcheck="false">
-                <button id="cfg-save" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="check"></span><span>Save changes</span></button>
-              </div>
-            </div>
-            <div id="cfg-restart-note" class="restart-note hidden"><span class="notice-icon" data-icon="warning"></span> The server is running — restart it to apply saved changes.</div>
-            <div class="notice notice-info">
-              <span class="notice-icon" data-icon="info"></span>
-              <div>
-                <strong>Minecraft EULA accepted automatically</strong>
-                <p>The panel always keeps <code>eula=true</code> in <code>eula.txt</code> so startup, installs and restores never stop at the EULA prompt.</p>
-              </div>
-            </div>
-            <div class="section-toolbar inner">
-              <div class="subtabs" role="tablist">
-                <button id="cfg-tab-guided" class="subtab active" type="button" role="tab">Guided editor</button>
-                <button id="cfg-tab-raw" class="subtab" type="button" role="tab">Raw file</button>
-              </div>
-              <select id="cfg-category" class="select select-sm" title="Category"></select>
-            </div>
-            <div id="cfg-pane-guided">
-              <div id="cfg-grid" class="cfg-grid"></div>
-              <div id="cfg-empty" class="empty-state hidden"><h3>No matching settings</h3><p>Try another filter or category.</p></div>
-            </div>
-            <div id="cfg-pane-raw" class="hidden">
-              <p class="inline-hint">Edit <code>server.properties</code> directly. Comments and unknown keys are preserved; values are validated before saving.</p>
-              <textarea id="cfg-raw" class="raw-editor" spellcheck="false" autocomplete="off" aria-label="Raw server.properties"></textarea>
-            </div>
-          </div>
-        </section>
-
-        <!-- Players -->
-        <section id="view-players" class="view hidden">
-          <div class="card glass players-directory-card">
+          <div class="card glass snapshots-card">
             <div class="card-head">
-              <div><h3>Player cards</h3><p id="players-directory-sub">Click a card to inspect inventory, stats, effects, and edit offline data</p></div>
-              <button id="players-refresh" class="btn btn-ghost btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
+              <div><h3>Software snapshots</h3><p>Loader, JARs, mods and configs — separate from world backups</p></div>
+              <span id="snapshots-summary-badge" class="badge badge-muted">0</span>
             </div>
-            <div id="players-directory" class="player-cards"></div>
-            <div id="players-empty" class="empty-state hidden">
-              <span class="empty-icon" data-icon="players"></span>
-              <h3>No players found yet</h3>
-              <p>Players appear here once they join the server or are added to the whitelist.</p>
+            <div class="backup-create-row">
+              <input id="snapshot-label" class="input" type="text" placeholder="Label (optional)" maxlength="120" spellcheck="false">
+              <button id="snapshot-create" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="download"></span><span>Create snapshot</span></button>
             </div>
-          </div>
-          <div class="players-layout">
-            <div class="card glass">
-              <div class="card-head">
-                <div><h3>Online now</h3><p id="players-online-sub">Players currently in game</p></div>
-              </div>
-              <div id="players-online" class="player-list"></div>
-              <div class="quick-actions">
-                <button class="btn btn-secondary btn-sm" type="button" data-player-action="whitelist-on">Whitelist ON</button>
-                <button class="btn btn-secondary btn-sm" type="button" data-player-action="whitelist-off">Whitelist OFF</button>
-                <button class="btn btn-secondary btn-sm" type="button" data-player-action="save-all">Save world</button>
-              </div>
-            </div>
-            <div class="card glass">
-              <div class="card-head"><div><h3>Add or manage a player</h3><p>Run a player command on the server</p></div></div>
-              <form id="player-action-form" class="player-form" autocomplete="off">
-                <input id="player-name-input" class="input" type="text" placeholder="Player name" maxlength="16" spellcheck="false" pattern="[A-Za-z0-9_]{1,16}" required>
-                <select id="player-action-select" class="select">
-                  <option value="whitelist-add">Add to whitelist</option>
-                  <option value="whitelist-remove">Remove from whitelist</option>
-                  <option value="op">Make operator</option>
-                  <option value="deop">Remove operator</option>
-                  <option value="kick">Kick</option>
-                  <option value="ban">Ban</option>
-                  <option value="pardon">Pardon</option>
-                </select>
-                <button class="btn btn-primary" type="submit"><span class="btn-icon" data-icon="check"></span><span>Apply</span></button>
-              </form>
-              <div id="players-command-hint" class="inline-hint">Player commands require the server to be running.</div>
-            </div>
-          </div>
-          <div class="three-col">
-            <div class="card glass">
-              <div class="card-head"><div><h3>Whitelist</h3><p id="whitelist-count">0 players</p></div></div>
-              <div id="players-whitelist" class="player-list compact"></div>
-            </div>
-            <div class="card glass">
-              <div class="card-head"><div><h3>Operators</h3><p id="ops-count">0 players</p></div></div>
-              <div id="players-ops" class="player-list compact"></div>
-            </div>
-            <div class="card glass">
-              <div class="card-head"><div><h3>Banned</h3><p id="bans-count">0 players</p></div></div>
-              <div id="players-banned" class="player-list compact"></div>
+            <div id="snapshots-list" class="backups-list"></div>
+            <div id="snapshots-empty" class="empty-state hidden">
+              <span class="empty-icon" data-icon="version"></span>
+              <h3>No snapshots yet</h3>
+              <p>Save one before switching loaders or testing mod changes.</p>
             </div>
           </div>
         </section>
 
-        <!-- Network / Playit.gg -->
-        <section id="view-network" class="view hidden">
-          <div id="playit-docker-warning" class="notice notice-warn hidden">
-            <span class="notice-icon" data-icon="warning"></span>
-            <div>
-              <strong>Paired container management unavailable</strong>
-              <p id="playit-docker-warning-text">The Docker API is unavailable. Check that your Docker socket proxy (or mounted Docker socket) is reachable and that DOCKER_HOST is configured so the panel can manage a dedicated playit agent container for this server.</p>
-            </div>
-          </div>
-          <div class="two-col">
-            <div class="card glass">
-              <div class="card-head">
-                <div><h3>Playit.gg account</h3><p id="playit-account-sub">Link your playit account or paste an agent key</p></div>
-                <span id="playit-linked-badge" class="badge badge-muted">Not linked</span>
-              </div>
-              <div id="playit-account-body" class="playit-body"></div>
-            </div>
-            <div class="card glass">
-              <div class="card-head">
-                <div><h3>Paired agent container</h3><p>Dedicated playit container sharing this server's network namespace</p></div>
-                <span id="playit-container-badge" class="badge badge-muted">—</span>
-              </div>
-              <div id="playit-container-body" class="playit-body"></div>
-              <div id="playit-container-actions" class="inline-actions"></div>
-            </div>
-          </div>
-          <div class="card glass">
-            <div class="card-head">
-              <div><h3>Tunnels</h3><p>Public routes on your playit account. The agent forwards them to 127.0.0.1 inside this server container.</p></div>
-              <button id="playit-tunnel-new" class="btn btn-primary btn-sm" type="button"><span class="btn-icon" data-icon="plus"></span><span>New tunnel</span></button>
-            </div>
-            <div id="playit-tunnels" class="tunnel-list"></div>
-            <div id="playit-tunnels-empty" class="empty-state hidden">
-              <span class="empty-icon" data-icon="network"></span>
-              <h3>No tunnels yet</h3>
-              <p>Create a tunnel to expose your Minecraft server through playit.gg.</p>
-              <button id="playit-tunnels-empty-new" class="btn btn-primary btn-sm" type="button">Create a tunnel</button>
-            </div>
-          </div>
-          <div class="two-col">
-            <div class="card glass">
-              <div class="card-head"><div><h3>Automatic network setup</h3><p>What the panel does when a playit account is linked</p></div></div>
-              <form id="playit-settings-form" class="playit-settings-form" autocomplete="off"></form>
-            </div>
-            <div class="card glass">
-              <div class="card-head">
-                <div><h3>Agent logs</h3><p>Recent output from the paired playit container</p></div>
-                <button id="playit-logs-refresh" class="btn btn-ghost btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
-              </div>
-              <pre id="playit-logs" class="agent-log">Load logs to inspect the playit agent.</pre>
-            </div>
-          </div>
-        </section>
-
-        <!-- Backups / Storage -->
+        <!-- Backups -->
         <section id="view-backups" class="view hidden">
           <div class="two-col">
             <div class="card glass">
               <div class="card-head">
-                <div><h3>Backups</h3><p>One-click world and full server snapshots</p></div>
-                <span id="backups-summary-badge" class="badge badge-muted">0 backups</span>
+                <div><h3>Backups</h3><p>Full backup = Software snapshot + World backup</p></div>
+                <span id="backups-summary-badge" class="badge badge-muted">0</span>
               </div>
               <div class="backup-create-row">
-                <select id="backup-kind" class="select" title="Backup scope">
-                  <option value="world">World only (overworld, Nether, End)</option>
-                  <option value="full">Full server (mods, configs, worlds)</option>
+                <select id="backup-kind" class="select">
+                  <option value="world">World only</option>
+                  <option value="full">Full (Snapshot + World)</option>
                 </select>
-                <input id="backup-label" class="input" type="text" placeholder="Optional label" maxlength="120" spellcheck="false">
-                <button id="backup-create" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="download"></span><span>Create backup</span></button>
+                <input id="backup-label" class="input" type="text" placeholder="Label (optional)" maxlength="120" spellcheck="false">
+                <button id="backup-create" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="download"></span><span>Backup now</span></button>
               </div>
               <div id="backups-quota" class="quota-bar-wrap"></div>
               <div id="backups-list" class="backups-list"></div>
               <div id="backups-empty" class="empty-state hidden">
                 <span class="empty-icon" data-icon="backups"></span>
                 <h3>No backups yet</h3>
-                <p>Create a world or full server backup. The server is paused briefly while files are archived.</p>
+                <p>Create a world or full backup above.</p>
               </div>
             </div>
             <div class="stack">
               <div class="card glass">
-                <div class="card-head"><div><h3>Storage usage</h3><p>Where server space is going</p></div></div>
+                <div class="card-head"><div><h3>Storage usage</h3><p>Disk breakdown for this server</p></div></div>
                 <div id="storage-usage" class="storage-usage"></div>
               </div>
               <div class="card glass">
-                <div class="card-head"><div><h3>Limits &amp; automation</h3><p>Quotas, scheduled backups and retention</p></div></div>
-                <form id="storage-settings-form" class="storage-form" autocomplete="off"></form>
-              </div>
-              <div class="card glass">
-                <div class="card-head"><div><h3>Import existing server</h3><p>Upload a .tar.gz or .zip of an old server folder</p></div></div>
+                <div class="card-head"><div><h3>Import server archive</h3><p>Upload a .tar.gz or .zip</p></div></div>
                 <form id="import-form" class="import-form" autocomplete="off">
                   <input id="import-file" class="input import-file" type="file" accept=".tar.gz,.tgz,.zip,.gz,application/gzip,application/zip" required>
-                  <label class="check-inline"><input id="import-replace" type="checkbox"><span>Replace files that already exist (default keeps existing worlds/mods and only adds missing files)</span></label>
+                  <label class="check-inline"><input id="import-replace" type="checkbox"><span>Replace existing files</span></label>
                   <div class="inline-actions">
-                    <button id="import-submit" class="btn btn-primary" type="submit"><span class="btn-icon" data-icon="download"></span><span>Upload &amp; import</span></button>
+                    <button id="import-submit" class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="download"></span><span>Upload &amp; import</span></button>
                     <span id="import-progress" class="inline-hint"></span>
                   </div>
-                  <p class="inline-hint">The server is stopped during import and a full safety backup is created first. Existing files are never deleted and .panel data is not imported.</p>
                 </form>
               </div>
               <div class="card glass">
-                <div class="card-head"><div><h3>Maintenance</h3><p>Free up space safely</p></div></div>
-                <div class="inline-actions">
-                  <button id="cleanup-temp" class="btn btn-secondary btn-sm" type="button"><span class="btn-icon" data-icon="trash"></span><span>Clean temporary files</span></button>
+                <div class="card-head"><div><h3>Cleanup</h3><p>Remove temporary files or rotated logs</p></div></div>
+                <div class="inline-actions" style="margin-top:0">
+                  <button id="cleanup-temp" class="btn btn-secondary btn-sm" type="button"><span class="btn-icon" data-icon="trash"></span><span>Clean temp</span></button>
                   <button id="cleanup-logs" class="btn btn-secondary btn-sm" type="button"><span class="btn-icon" data-icon="trash"></span><span>Clean old logs</span></button>
                 </div>
-                <p id="cleanup-hint" class="inline-hint">Log cleanup removes rotated logs older than the retention setting. Temporary files include staging folders and aborted uploads.</p>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Network (Direct Port Forwarding + Optional Playit Addon) -->
+        <section id="view-network" class="view hidden">
+          <div class="card glass" id="net-direct-card">
+            <div class="card-head">
+              <div><h3>Direct connection</h3><p>Connect directly using exposed ports</p></div>
+              <span id="net-addon-badge" class="badge badge-muted">Port forwarding</span>
+            </div>
+            <div class="info-list" id="net-direct-info"></div>
+            <p class="inline-hint">Forward TCP + UDP on the game port in your router/firewall to let players join without an addon.</p>
+          </div>
+          <div id="net-addon-mount" class="net-addon-mount"></div>
+          <div id="net-no-addon-card" class="card glass hidden">
+            <div class="card-head">
+              <div><h3>Playit.gg addon</h3><p>Optional tunnel module</p></div>
+              <span class="badge badge-muted">Not installed</span>
+            </div>
+            <p class="inline-hint" style="margin-top:0">This container was built without the optional Playit.gg addon. Players can connect via your exposed game port, or switch to the <code>with-playit</code> image for built-in tunnels.</p>
+          </div>
+        </section>
+
+        <!-- Consolidated Settings -->
+        <section id="view-settings" class="view hidden">
+          <div class="section-toolbar">
+            <div class="subtabs" role="tablist">
+              <button class="subtab active" type="button" data-settings-tab="server">Server</button>
+              <button class="subtab" type="button" data-settings-tab="storage">Storage &amp; Backups</button>
+              <button class="subtab" type="button" data-settings-tab="addons">Addons &amp; Info</button>
+            </div>
+          </div>
+
+          <div id="settings-pane-server" class="card glass">
+            <div class="card-head cfg-head">
+              <div><h3>Server settings</h3><p>Scoped to this server’s <code>server.properties</code></p></div>
+              <div class="cfg-actions">
+                <input id="cfg-filter" class="input input-sm" type="search" placeholder="Search settings…" spellcheck="false">
+                <button id="cfg-save" class="btn btn-primary" type="button"><span class="btn-icon" data-icon="check"></span><span>Save</span></button>
+              </div>
+            </div>
+            <div id="cfg-restart-note" class="restart-note hidden"><span class="notice-icon" data-icon="warning"></span> Restart the server to apply changes.</div>
+            <div class="section-toolbar inner">
+              <div class="subtabs" role="tablist">
+                <button id="cfg-tab-guided" class="subtab active" type="button" role="tab">Guided</button>
+                <button id="cfg-tab-raw" class="subtab" type="button" role="tab">Raw file</button>
+              </div>
+              <select id="cfg-category" class="select select-sm" title="Category"></select>
+            </div>
+            <div id="cfg-pane-guided">
+              <div id="cfg-grid" class="cfg-grid"></div>
+              <div id="cfg-empty" class="empty-state hidden"><h3>No matches</h3><p>Try another filter.</p></div>
+            </div>
+            <div id="cfg-pane-raw" class="hidden">
+              <textarea id="cfg-raw" class="raw-editor" spellcheck="false" autocomplete="off" aria-label="Raw server.properties"></textarea>
+            </div>
+          </div>
+
+          <div id="settings-pane-storage" class="card glass hidden">
+            <div class="card-head"><div><h3>Storage &amp; backup rules</h3><p>Quotas, retention and scheduled backups for this server</p></div></div>
+            <form id="storage-settings-form" class="storage-form" autocomplete="off"></form>
+          </div>
+
+          <div id="settings-pane-addons" class="stack hidden">
+            <div class="card glass">
+              <div class="card-head"><div><h3>Installed addons</h3><p>Optional modules loaded in this container</p></div></div>
+              <div id="settings-addons-list" class="info-list"></div>
+            </div>
+            <div class="card glass">
+              <div class="card-head"><div><h3>Panel info</h3><p>Version and data isolation</p></div></div>
+              <div id="settings-panel-info" class="info-list"></div>
             </div>
           </div>
         </section>
@@ -551,6 +654,7 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
   <div id="modal-root"></div>
+  <script src="/mc-advancements.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

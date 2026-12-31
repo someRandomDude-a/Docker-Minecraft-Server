@@ -313,7 +313,8 @@ async function createBackup(serverDir, dataDir, options = {}) {
   }
 }
 
-async function listBackups(dataDir) {
+async function listBackups(dataDir, options = {}) {
+  const includeParts = options.includeParts === true;
   const dir = backupDir(dataDir);
   let names;
   try {
@@ -321,26 +322,62 @@ async function listBackups(dataDir) {
   } catch {
     return [];
   }
+  const seen = new Set();
   const out = [];
+  const referencedParts = new Set();
   for (const name of names) {
-    if (!name.endsWith('.tar.gz')) continue;
-    const id = name.slice(0, -'.tar.gz'.length);
-    if (!/^backup-[A-Za-z0-9_-]{6,80}$/.test(id)) continue;
-    let stat;
-    try {
-      stat = await fsp.stat(path.join(dir, name));
-    } catch {
-      continue;
-    }
+    let id = null;
+    let isMetaOnly = false;
+    if (name.endsWith('.tar.gz')) id = name.slice(0, -'.tar.gz'.length);
+    else if (name.endsWith('.json')) {
+      id = name.slice(0, -'.json'.length);
+      isMetaOnly = true;
+    } else continue;
+    if (!/^backup-[A-Za-z0-9_-]{6,80}$/.test(id) || seen.has(id)) continue;
     let meta = null;
     try {
       meta = await readJson(path.join(dir, `${id}.json`), null);
     } catch {
       meta = null;
     }
+    if (isMetaOnly) {
+      // Composite full backups (snapshot + world backup) only have a manifest json.
+      if (!meta || !meta.composite || !meta.snapshotId || !meta.worldBackupId) continue;
+      seen.add(id);
+      referencedParts.add(meta.worldBackupId);
+      out.push({
+        id,
+        type: 'full',
+        composite: true,
+        snapshotId: meta.snapshotId,
+        worldBackupId: meta.worldBackupId,
+        createdAt: meta.createdAt || new Date().toISOString(),
+        sizeBytes: Number(meta.sizeBytes) || 0,
+        originalBytes: Number(meta.originalBytes) || 0,
+        fileCount: Number(meta.fileCount) || 0,
+        label: meta.label || '',
+        auto: Boolean(meta.auto),
+        levelName: meta.levelName || 'world',
+        worldDirs: Array.isArray(meta.worldDirs) ? meta.worldDirs : [],
+        mcVersion: meta.mcVersion || null,
+        loader: meta.loader || null,
+        loaderVersion: meta.loaderVersion || null,
+      });
+      continue;
+    }
+    let stat;
+    try {
+      stat = await fsp.stat(path.join(dir, name));
+    } catch {
+      continue;
+    }
+    seen.add(id);
     out.push({
       id,
       type: meta && meta.type === 'full' ? 'full' : 'world',
+      composite: Boolean(meta && meta.composite),
+      snapshotId: (meta && meta.snapshotId) || null,
+      worldBackupId: (meta && meta.worldBackupId) || null,
       createdAt: (meta && meta.createdAt) || stat.mtime.toISOString(),
       sizeBytes: stat.size,
       originalBytes: (meta && meta.originalBytes) || 0,
@@ -351,38 +388,75 @@ async function listBackups(dataDir) {
       worldDirs: (meta && Array.isArray(meta.worldDirs) && meta.worldDirs) || [],
       mcVersion: (meta && meta.mcVersion) || null,
       loader: (meta && meta.loader) || null,
+      loaderVersion: (meta && meta.loaderVersion) || null,
     });
   }
-  out.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id));
-  return out;
+  const filtered = includeParts ? out : out.filter((b) => b.composite || !referencedParts.has(b.id));
+  filtered.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id));
+  return filtered;
+}
+
+async function createCompositeFullRecord(dataDir, { snapshot, worldBackup, label = '', auto = false }) {
+  const id = formatBackupId();
+  const dir = backupDir(dataDir);
+  await ensureDir(dir);
+  const paths = backupPaths(dataDir, id);
+  const meta = {
+    id,
+    type: 'full',
+    composite: true,
+    snapshotId: snapshot.id,
+    worldBackupId: worldBackup.id,
+    createdAt: new Date().toISOString(),
+    sizeBytes: (Number(snapshot.sizeBytes) || 0) + (Number(worldBackup.sizeBytes) || 0),
+    originalBytes: (Number(snapshot.originalBytes) || 0) + (Number(worldBackup.originalBytes) || 0),
+    fileCount: (Number(snapshot.fileCount) || 0) + (Number(worldBackup.fileCount) || 0),
+    label: typeof label === 'string' ? label.slice(0, 120) : '',
+    auto: Boolean(auto),
+    levelName: worldBackup.levelName || 'world',
+    worldDirs: Array.isArray(worldBackup.worldDirs) ? worldBackup.worldDirs : [],
+    mcVersion: snapshot.mcVersion || worldBackup.mcVersion || null,
+    loader: snapshot.loader || worldBackup.loader || null,
+    loaderVersion: snapshot.loaderVersion || null,
+  };
+  await writeJson(paths.meta, meta, 0o600);
+  return meta;
 }
 
 async function getBackup(dataDir, idRaw) {
   const id = validateBackupId(idRaw);
   const paths = backupPaths(dataDir, id);
-  let stat;
+  let stat = null;
   try {
     stat = await fsp.stat(paths.archive);
   } catch {
-    throw httpError(404, 'Backup not found');
+    stat = null;
   }
-  const backups = await listBackups(dataDir);
+  const backups = await listBackups(dataDir, { includeParts: true });
   const meta = backups.find((b) => b.id === id);
-  return meta || { id, type: 'world', createdAt: stat.mtime.toISOString(), sizeBytes: stat.size, label: '', auto: false };
+  if (meta) return meta;
+  if (!stat) throw httpError(404, 'Backup not found');
+  return { id, type: 'world', createdAt: stat.mtime.toISOString(), sizeBytes: stat.size, label: '', auto: false };
 }
 
 async function deleteBackup(dataDir, idRaw) {
   const id = validateBackupId(idRaw);
   const paths = backupPaths(dataDir, id);
-  let removed = false;
-  try {
-    await fsp.rm(paths.archive, { force: true });
-    removed = true;
-  } catch {
-    /* ignore */
-  }
+  let meta = null;
+  try { meta = await readJson(paths.meta, null); } catch { meta = null; }
+  let existed = false;
+  try { await fsp.access(paths.archive); existed = true; } catch { /* ignore */ }
+  try { await fsp.access(paths.meta); existed = true; } catch { /* ignore */ }
+  await fsp.rm(paths.archive, { force: true }).catch(() => {});
   await fsp.rm(paths.meta, { force: true }).catch(() => {});
-  if (!removed) throw httpError(404, 'Backup not found');
+  // If this was a composite full backup, clean up its internal world archive part
+  // (software snapshots live in .panel/snapshots/ and remain independent).
+  if (meta && meta.composite && meta.worldBackupId && /^backup-[A-Za-z0-9_-]{6,80}$/.test(meta.worldBackupId)) {
+    const wp = backupPaths(dataDir, meta.worldBackupId);
+    await fsp.rm(wp.archive, { force: true }).catch(() => {});
+    await fsp.rm(wp.meta, { force: true }).catch(() => {});
+  }
+  if (!existed) throw httpError(404, 'Backup not found');
   return { deleted: id };
 }
 
@@ -1002,6 +1076,8 @@ async function mergeExtractedTree(serverDir, sourceRoot, options = {}) {
 }
 
 module.exports = {
+  BLOCK,
+  buildHeader,
   backupDir,
   backupPaths,
   validateBackupId,
@@ -1009,6 +1085,7 @@ module.exports = {
   readLevelName,
   collectWorldDirs,
   createBackup,
+  createCompositeFullRecord,
   listBackups,
   getBackup,
   deleteBackup,

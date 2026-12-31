@@ -3,7 +3,8 @@
 /**
  * Version-aware player directory, inspector and offline editor.
  *
- * - Reads usercache / whitelist / ops / bans and world/playerdata/*.dat.
+ * - Reads usercache / whitelist / ops / bans and player NBT files from both the
+ *   legacy world/playerdata layout and the newer world/players/data layout.
  * - Parses gzip-compressed NBT without external dependencies.
  * - Exposes read-only inspection (inventory, ender chest, effects, spawn,
  *   advancements, stats, gamemode, XP, health, hunger, position).
@@ -40,8 +41,8 @@ const DIMENSION_RE = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
 // repeated panel refreshes do not re-read and decompress every NBT file.
 const nameMapCache = new Map();
 const dataSummaryCache = new Map();
-const DATA_CACHE_PRUNE_THRESHOLD = 10000;
-const DATA_CACHE_KEEP_AFTER_PRUNE = 5000;
+const DATA_CACHE_PRUNE_THRESHOLD = 400;
+const DATA_CACHE_KEEP_AFTER_PRUNE = 200;
 
 const EFFECT_NAMES = {
   1: 'speed',
@@ -289,51 +290,198 @@ function readItemName(item) {
   }
   const components = getTag(item, 'components');
   if (components && components.type === TAG.COMPOUND) {
-    const nameTag = getTag(components, 'minecraft:custom_name');
+    const nameTag = getTag(components, 'minecraft:custom_name') || getTag(components, 'minecraft:item_name');
     const parsed = entityName(nameTag);
     if (parsed) return parsed;
   }
   return null;
 }
 
-function readItemEnchantments(item) {
-  const names = [];
+function readItemLore(item) {
+  const out = [];
+  const collect = (loreTag) => {
+    if (!loreTag || loreTag.type !== TAG.LIST) return;
+    for (const line of listItems(loreTag).slice(0, 12)) {
+      let text = '';
+      if (typeof line === 'string') text = jsonTextToPlain(line);
+      else if (line instanceof Map) text = jsonTextToPlain(toPlain({ type: TAG.COMPOUND, value: line }));
+      else text = jsonTextToPlain(line);
+      if (text) out.push(text.slice(0, 160));
+    }
+  };
   const tag = getTag(item, 'tag');
   if (tag && tag.type === TAG.COMPOUND) {
-    const ench = getTag(tag, 'Enchantments');
-    if (ench && ench.type === TAG.LIST) {
+    const display = getTag(tag, 'display');
+    if (display && display.type === TAG.COMPOUND) collect(getTag(display, 'Lore'));
+  }
+  const components = getTag(item, 'components');
+  if (components && components.type === TAG.COMPOUND) collect(getTag(components, 'minecraft:lore'));
+  return out;
+}
+
+function readEnchantmentList(item) {
+  const entries = [];
+  const push = (idRaw, lvlRaw, stored = false) => {
+    const level = Math.max(1, Math.min(255, numericValue(lvlRaw, 1)));
+    let id = '';
+    if (typeof idRaw === 'string') id = idRaw;
+    else if (typeof idRaw === 'number') id = `#${idRaw}`;
+    if (!id) return;
+    entries.push({ id: stripMinecraft(id), fullId: id, level, stored });
+  };
+  // Legacy NBT tag.Enchantments / tag.StoredEnchantments
+  const tag = getTag(item, 'tag');
+  if (tag && tag.type === TAG.COMPOUND) {
+    for (const [field, stored] of [['Enchantments', false], ['ench', false], ['StoredEnchantments', true]]) {
+      const ench = getTag(tag, field);
+      if (!ench || ench.type !== TAG.LIST) continue;
       for (const entry of listItems(ench)) {
         const wrapper = { type: TAG.COMPOUND, value: entry };
         const idTag = getTag(wrapper, 'id');
-        const lvl = numericValue(getTag(wrapper, 'lvl'), 1);
-        if (idTag && idTag.type === TAG.STRING) names.push(`${stripMinecraft(idTag.value)} ${lvl}`);
-        else if (idTag && typeof idTag.value === 'number') names.push(`#${idTag.value} ${lvl}`);
+        const lvl = getTag(wrapper, 'lvl');
+        if (idTag && idTag.type === TAG.STRING) push(idTag.value, lvl, stored);
+        else if (idTag && typeof idTag.value === 'number') push(idTag.value, lvl, stored);
       }
     }
   }
-  return names.slice(0, 12);
+  // Modern data components (1.20.5+ / 1.21+ / 26.2)
+  const components = getTag(item, 'components');
+  if (components && components.type === TAG.COMPOUND) {
+    for (const [field, stored] of [['minecraft:enchantments', false], ['minecraft:stored_enchantments', true]]) {
+      const comp = getTag(components, field);
+      if (!comp || comp.type !== TAG.COMPOUND) continue;
+      const levels = getTag(comp, 'levels');
+      const map = levels && levels.type === TAG.COMPOUND ? levels.value : comp.value;
+      if (!(map instanceof Map)) continue;
+      for (const [k, v] of map.entries()) {
+        if (k === 'show_in_tooltip' || k === 'levels') continue;
+        push(k, v, stored);
+      }
+    }
+  }
+  return entries.slice(0, 16);
+}
+
+function readItemEnchantments(item) {
+  return readEnchantmentList(item).map((e) => `${e.id} ${e.level}`).slice(0, 12);
+}
+
+function readItemExtras(item) {
+  const extras = {};
+  const tag = getTag(item, 'tag');
+  const components = getTag(item, 'components');
+  let damage = null;
+  let maxDamage = null;
+  let unbreakable = false;
+  let rarity = null;
+  let potion = null;
+  let customModelData = null;
+
+  if (tag && tag.type === TAG.COMPOUND) {
+    const d = getTag(tag, 'Damage');
+    if (d) damage = Math.max(0, numericValue(d, 0));
+    if (numericValue(getTag(tag, 'Unbreakable'), 0) > 0) unbreakable = true;
+    const p = getTag(tag, 'Potion');
+    if (p && p.type === TAG.STRING) potion = stripMinecraft(p.value);
+    const cmd = getTag(tag, 'CustomModelData');
+    if (cmd) customModelData = numericValue(cmd, 0);
+  }
+  if (components && components.type === TAG.COMPOUND) {
+    const d = getTag(components, 'minecraft:damage');
+    if (d) damage = Math.max(0, numericValue(d, 0));
+    const md = getTag(components, 'minecraft:max_damage');
+    if (md) maxDamage = Math.max(1, numericValue(md, 0));
+    if (getTag(components, 'minecraft:unbreakable')) unbreakable = true;
+    const r = getTag(components, 'minecraft:rarity');
+    if (r && r.type === TAG.STRING) rarity = r.value.toLowerCase();
+    const pc = getTag(components, 'minecraft:potion_contents');
+    if (pc && pc.type === TAG.COMPOUND) {
+      const p = getTag(pc, 'potion');
+      if (p && p.type === TAG.STRING) potion = stripMinecraft(p.value);
+    } else if (pc && pc.type === TAG.STRING) {
+      potion = stripMinecraft(pc.value);
+    }
+    const trim = getTag(components, 'minecraft:trim');
+    if (trim && trim.type === TAG.COMPOUND) {
+      const mat = getTag(trim, 'material');
+      const pat = getTag(trim, 'pattern');
+      if (mat && pat && mat.type === TAG.STRING && pat.type === TAG.STRING) {
+        extras.trim = `${stripMinecraft(pat.value)} (${stripMinecraft(mat.value)})`;
+      }
+    }
+  }
+  if (damage !== null && damage > 0) extras.damage = damage;
+  if (maxDamage !== null && maxDamage > 0) extras.maxDamage = maxDamage;
+  if (unbreakable) extras.unbreakable = true;
+  if (rarity) extras.rarity = rarity;
+  if (potion) extras.potion = potion;
+  if (customModelData !== null) extras.customModelData = customModelData;
+  const lore = readItemLore(item);
+  if (lore.length) extras.lore = lore;
+  return extras;
+}
+
+function parseSingleItem(item, slotOverride) {
+  if (!item || item.type !== TAG.COMPOUND) return null;
+  const idTag = getTag(item, 'id');
+  if (!idTag || idTag.type !== TAG.STRING) return null;
+  const slot = slotOverride !== undefined ? slotOverride : numericValue(getTag(item, 'Slot'), -1);
+  const countTag = getTag(item, 'count') || getTag(item, 'Count');
+  const count = Math.max(1, numericValue(countTag, 1));
+  const enchantmentDetails = readEnchantmentList(item);
+  const extras = readItemExtras(item);
+  return {
+    slot,
+    id: stripMinecraft(idTag.value),
+    fullId: idTag.value,
+    count,
+    name: readItemName(item),
+    enchantments: enchantmentDetails.map((e) => `${e.id} ${e.level}`).slice(0, 12),
+    enchantmentDetails,
+    ...extras,
+  };
 }
 
 function parseItems(listTag) {
   const items = [];
   for (const entry of listItems(listTag)) {
-    const item = { type: TAG.COMPOUND, value: entry };
-    const idTag = getTag(item, 'id');
-    if (!idTag || idTag.type !== TAG.STRING) continue;
-    const slot = numericValue(getTag(item, 'Slot'), -1);
-    const countTag = getTag(item, 'count') || getTag(item, 'Count');
-    const count = Math.max(1, numericValue(countTag, 1));
-    items.push({
-      slot,
-      id: stripMinecraft(idTag.value),
-      fullId: idTag.value,
-      count,
-      name: readItemName(item),
-      enchantments: readItemEnchantments(item),
-    });
+    const parsed = parseSingleItem({ type: TAG.COMPOUND, value: entry });
+    if (parsed) items.push(parsed);
   }
   items.sort((a, b) => a.slot - b.slot || a.id.localeCompare(b.id));
   return items;
+}
+
+function readEquipment(root, inventoryItems) {
+  const equipment = { head: null, chest: null, legs: null, feet: null, offhand: null, body: null };
+  // Legacy slots inside Inventory list
+  for (const item of inventoryItems) {
+    if (item.slot === 103) equipment.head = item;
+    else if (item.slot === 102) equipment.chest = item;
+    else if (item.slot === 101) equipment.legs = item;
+    else if (item.slot === 100) equipment.feet = item;
+    else if (item.slot === -106) equipment.offhand = item;
+  }
+  // Modern 1.21.5+ / 26.2 root `equipment` compound
+  const eqTag = getTag(root, 'equipment');
+  if (eqTag && eqTag.type === TAG.COMPOUND) {
+    const slots = [
+      ['head', 103],
+      ['chest', 102],
+      ['legs', 101],
+      ['feet', 100],
+      ['offhand', -106],
+      ['body', -107],
+    ];
+    for (const [key, slotNum] of slots) {
+      const sub = getTag(eqTag, key);
+      if (sub && sub.type === TAG.COMPOUND) {
+        const parsed = parseSingleItem(sub, slotNum);
+        if (parsed) equipment[key] = parsed;
+      }
+    }
+  }
+  return equipment;
 }
 
 function parseEffects(listTag) {
@@ -459,22 +607,58 @@ async function loadNameMaps(serverDir) {
   return value;
 }
 
+// Minecraft 26.2 moved per-player files from world/{playerdata,stats,advancements}
+// to world/players/{data,stats,advancements}. Support both layouts so existing
+// worlds and newly generated worlds are inspected read-only without requiring
+// players to rejoin.
+function playerLayoutDirs(worldDir, kind) {
+  if (kind === 'data') return [path.join(worldDir, 'players', 'data'), path.join(worldDir, 'playerdata')];
+  if (kind === 'stats') return [path.join(worldDir, 'players', 'stats'), path.join(worldDir, 'stats')];
+  if (kind === 'advancements') return [path.join(worldDir, 'players', 'advancements'), path.join(worldDir, 'advancements')];
+  return [];
+}
+
+async function resolvePlayerFile(worldDir, kind, filename) {
+  const dirs = playerLayoutDirs(worldDir, kind);
+  for (const dir of dirs) {
+    const file = path.join(dir, filename);
+    try {
+      if ((await fsp.stat(file)).isFile()) return { file, dir, exists: true };
+    } catch {
+      /* try next layout */
+    }
+  }
+  let dir = dirs[0];
+  for (const candidate of dirs) {
+    try {
+      if ((await fsp.stat(candidate)).isDirectory()) {
+        dir = candidate;
+        break;
+      }
+    } catch {
+      /* try next layout */
+    }
+  }
+  return { file: path.join(dir, filename), dir, exists: false };
+}
+
 async function listPlayerDataFiles(worldDir) {
-  const dir = path.join(worldDir, 'playerdata');
-  let entries = [];
-  try {
-    entries = await fsp.readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
+  const out = new Map();
+  for (const dir of playerLayoutDirs(worldDir, 'data')) {
+    let entries = [];
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith('.dat')) continue;
+      const uuid = normalizeUuid(ent.name.slice(0, -4));
+      if (!uuid || out.has(uuid)) continue;
+      out.set(uuid, { uuid, file: path.join(dir, ent.name) });
+    }
   }
-  const out = [];
-  for (const ent of entries) {
-    if (!ent.isFile() || !ent.name.endsWith('.dat')) continue;
-    const uuid = normalizeUuid(ent.name.slice(0, -4));
-    if (!uuid) continue;
-    out.push({ uuid, file: path.join(dir, ent.name) });
-  }
-  return out;
+  return [...out.values()];
 }
 
 async function readPlayerSummary(file) {
@@ -518,6 +702,7 @@ async function summarizeDataFile(root) {
     maxHealth: parseAttributes(getField(root, 'Attributes', 'attributes')),
     foodLevel: numericValue(getField(root, 'foodLevel', 'food_level'), 20),
     xpLevel: numericValue(getField(root, 'XpLevel', 'xp_level'), 0),
+    xpProgress: round4(numericValue(getField(root, 'XpP', 'xp_p'), 0)),
     effectsCount: listItems(getField(root, 'ActiveEffects', 'active_effects')).length,
     position: vecFromList(getField(root, 'Pos', 'pos')),
   };
@@ -600,10 +785,53 @@ async function listPlayers(serverDir, options = {}) {
     e.online = true;
   }
 
-  const players = [...entries.values()].map((e) => ({
-    ...e,
-    online: e.online || onlineSet.has(String(e.name || '').toLowerCase()),
-  }));
+  const [opsList, wlList, banList] = await Promise.all([
+    readJsonSafe(path.join(serverDir, 'ops.json'), []),
+    readJsonSafe(path.join(serverDir, 'whitelist.json'), []),
+    readJsonSafe(path.join(serverDir, 'banned-players.json'), []),
+  ]);
+  const opsById = new Map();
+  const opsByName = new Map();
+  for (const o of Array.isArray(opsList) ? opsList : []) {
+    if (!o) continue;
+    const u = normalizeUuid(o.uuid);
+    if (u) opsById.set(u, Number(o.level) || 4);
+    if (typeof o.name === 'string') opsByName.set(o.name.toLowerCase(), Number(o.level) || 4);
+  }
+  const wlIds = new Set();
+  const wlNames = new Set();
+  for (const w of Array.isArray(wlList) ? wlList : []) {
+    if (!w) continue;
+    const u = normalizeUuid(w.uuid);
+    if (u) wlIds.add(u);
+    if (typeof w.name === 'string') wlNames.add(w.name.toLowerCase());
+  }
+  const banById = new Map();
+  const banByName = new Map();
+  for (const b of Array.isArray(banList) ? banList : []) {
+    if (!b) continue;
+    const u = normalizeUuid(b.uuid);
+    const reason = typeof b.reason === 'string' ? b.reason : '';
+    if (u) banById.set(u, reason);
+    if (typeof b.name === 'string') banByName.set(b.name.toLowerCase(), reason);
+  }
+
+  const players = [...entries.values()].map((e) => {
+    const u = e.uuid ? normalizeUuid(e.uuid) : null;
+    const lower = e.name ? String(e.name).toLowerCase() : '';
+    const opLevel = (u && opsById.get(u)) || (lower && opsByName.get(lower)) || 0;
+    const banned = Boolean((u && banById.has(u)) || (lower && banByName.has(lower)));
+    const banReason = (u && banById.get(u)) || (lower && banByName.get(lower)) || null;
+    return {
+      ...e,
+      online: e.online || onlineSet.has(lower),
+      op: opLevel > 0,
+      opLevel,
+      whitelisted: Boolean((u && wlIds.has(u)) || (lower && wlNames.has(lower))),
+      banned,
+      banReason: banned ? banReason : null,
+    };
+  });
   players.sort((a, b) => {
     if (a.online !== b.online) return a.online ? -1 : 1;
     const an = a.name || '';
@@ -624,8 +852,9 @@ async function listPlayers(serverDir, options = {}) {
 // ---------- detail ----------
 
 async function readStatsSummary(worldDir, uuid) {
-  const file = path.join(worldDir, 'stats', `${uuid}.json`);
-  const raw = await readJsonSafe(file, null);
+  const resolved = await resolvePlayerFile(worldDir, 'stats', `${uuid}.json`);
+  if (!resolved.exists) return { available: false, highlights: [], groups: [] };
+  const raw = await readJsonSafe(resolved.file, null);
   if (!raw || typeof raw !== 'object') return { available: false, highlights: [], groups: [] };
   const stats = raw.stats && typeof raw.stats === 'object' ? raw.stats : null;
   const custom = stats && stats['minecraft:custom'] && typeof stats['minecraft:custom'] === 'object' ? stats['minecraft:custom'] : null;
@@ -648,10 +877,21 @@ async function readStatsSummary(worldDir, uuid) {
     blocksPlaced: 0,
     itemsCrafted: 0,
   };
+  const categories = {};
   if (stats) {
     for (const [key, bucket] of Object.entries(stats)) {
-      if (!bucket || typeof bucket !== 'object' || key === 'minecraft:custom') continue;
-      const total = Object.values(bucket).reduce((s, n) => s + (Number.isFinite(Number(n)) ? Number(n) : 0), 0);
+      if (!bucket || typeof bucket !== 'object') continue;
+      const cat = stripMinecraft(key);
+      const list = [];
+      let total = 0;
+      for (const [entryKey, rawVal] of Object.entries(bucket)) {
+        const n = Number(rawVal);
+        if (!Number.isFinite(n)) continue;
+        total += n;
+        list.push({ id: stripMinecraft(entryKey), fullId: entryKey, value: n });
+      }
+      list.sort((a, b) => b.value - a.value || a.id.localeCompare(b.id));
+      categories[cat] = { total, count: list.length, entries: list.slice(0, 250), truncated: list.length > 250 };
       if (key === 'minecraft:mined') value.blocksMined = total;
       else if (key === 'minecraft:used') value.blocksPlaced = total;
       else if (key === 'minecraft:crafted') value.itemsCrafted = total;
@@ -670,26 +910,73 @@ async function readStatsSummary(worldDir, uuid) {
     { key: 'blocksPlaced', label: 'Blocks placed', value: value.blocksPlaced },
     { key: 'itemsCrafted', label: 'Items crafted', value: value.itemsCrafted },
   ];
-  return { available: true, value, highlights, groups: stats ? Object.keys(stats).length : 0 };
+  return { available: true, value, highlights, groups: stats ? Object.keys(stats).length : 0, categories };
 }
 
 async function readAdvancementsSummary(worldDir, uuid) {
-  const file = path.join(worldDir, 'advancements', `${uuid}.json`);
-  const raw = await readJsonSafe(file, null);
-  if (!raw || typeof raw !== 'object') return { available: false, total: 0, done: 0, completed: [] };
-  const keys = Object.keys(raw);
+  const resolved = await resolvePlayerFile(worldDir, 'advancements', `${uuid}.json`);
+  if (!resolved.exists) return { available: false, total: 0, done: 0, completed: [], entries: [], categories: [], recipesDone: 0, recipesTotal: 0 };
+  const raw = await readJsonSafe(resolved.file, null);
+  if (!raw || typeof raw !== 'object') return { available: false, total: 0, done: 0, completed: [], entries: [], categories: [], recipesDone: 0, recipesTotal: 0 };
   const completed = [];
-  for (const key of keys) {
+  const entries = [];
+  const catMap = new Map();
+  let total = 0;
+  let recipesDone = 0;
+  let recipesTotal = 0;
+  for (const key of Object.keys(raw)) {
+    if (key === 'DataVersion') continue;
     const entry = raw[key];
-    if (entry && entry.done === true) completed.push(stripMinecraft(key));
+    if (!entry || typeof entry !== 'object') continue;
+    const done = entry.done === true;
+    const stripped = stripMinecraft(key);
+    const ns = key.includes(':') ? key.slice(0, key.indexOf(':')) : 'minecraft';
+    if (stripped.startsWith('recipes/')) {
+      recipesTotal++;
+      if (done) recipesDone++;
+      continue;
+    }
+    total++;
+    const category = stripped.includes('/') ? stripped.slice(0, stripped.indexOf('/')) : 'other';
+    const criteria = entry.criteria && typeof entry.criteria === 'object' ? Object.keys(entry.criteria) : [];
+    const dates = criteria.map((c) => entry.criteria[c]).filter((v) => typeof v === 'string').sort();
+    const lastDate = dates.length ? dates[dates.length - 1] : null;
+    if (done) completed.push(stripped);
+    entries.push({
+      id: stripped,
+      fullId: key,
+      namespace: ns,
+      category,
+      name: stripped.includes('/') ? stripped.slice(stripped.indexOf('/') + 1) : stripped,
+      done,
+      criteriaDone: criteria.length,
+      completedAt: done ? lastDate : null,
+    });
+    const cat = catMap.get(category) || { id: category, done: 0, total: 0 };
+    cat.total++;
+    if (done) cat.done++;
+    catMap.set(category, cat);
   }
   completed.sort();
+  entries.sort((a, b) => (a.done === b.done ? a.id.localeCompare(b.id) : a.done ? -1 : 1));
+  const order = ['story', 'nether', 'end', 'adventure', 'husbandry'];
+  const categories = [...catMap.values()].sort((a, b) => {
+    const ai = order.indexOf(a.id);
+    const bi = order.indexOf(b.id);
+    if (ai !== -1 || bi !== -1) return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    return a.id.localeCompare(b.id);
+  });
   return {
     available: true,
-    total: keys.length,
+    total,
     done: completed.length,
     completed: completed.slice(0, 80),
     truncated: completed.length > 80,
+    entries: entries.slice(0, 300),
+    entriesTruncated: entries.length > 300,
+    categories,
+    recipesDone,
+    recipesTotal,
   };
 }
 
@@ -698,7 +985,8 @@ async function getPlayerDetail(serverDir, uuidRaw, options = {}) {
   if (!uuid) throw httpError(400, 'Invalid player UUID');
   const worldDir = await worldDirFor(serverDir);
   const maps = await loadNameMaps(serverDir);
-  const file = path.join(worldDir, 'playerdata', `${uuid}.dat`);
+  const resolved = await resolvePlayerFile(worldDir, 'data', `${uuid}.dat`);
+  const file = resolved.file;
   const online = (options.onlinePlayers || []).some((n) => String(n).toLowerCase() === String(maps.byUuid.get(uuid) || '').toLowerCase());
   const base = {
     uuid,
@@ -740,6 +1028,9 @@ async function getPlayerDetail(serverDir, uuidRaw, options = {}) {
   const pos = vecFromList(getField(root, 'Pos', 'pos'));
   const rotation = listItems(getField(root, 'Rotation', 'rotation')).map((v) => Number(v));
   const inventory = parseItems(getField(root, 'Inventory', 'inventory'));
+  const equipment = readEquipment(root, inventory);
+  const selectedSlotRaw = numericValue(getField(root, 'SelectedItemSlot', 'selected_item_slot'), 0);
+  const selectedSlot = Number.isInteger(selectedSlotRaw) && selectedSlotRaw >= 0 && selectedSlotRaw <= 8 ? selectedSlotRaw : 0;
   const enderItems = parseItems(getField(root, 'EnderItems', 'ender_items'));
   const effects = parseEffects(getField(root, 'ActiveEffects', 'active_effects'));
   const healthRounded = round4(health);
@@ -787,7 +1078,12 @@ async function getPlayerDetail(serverDir, uuidRaw, options = {}) {
       total: numericValue(getField(root, 'XpTotal', 'xp_total'), 0),
     },
     effects,
-    inventory: { items: inventory, count: inventory.reduce((s, i) => s + i.count, 0) },
+    inventory: {
+      items: inventory,
+      count: inventory.reduce((s, i) => s + i.count, 0),
+      selectedSlot,
+      equipment,
+    },
     enderChest: { items: enderItems, count: enderItems.reduce((s, i) => s + i.count, 0) },
     advancements,
     stats,
@@ -839,7 +1135,8 @@ async function editPlayer(serverDir, dataDir, uuidRaw, edits) {
   }
   if (!changes.length) throw httpError(400, 'No changes were provided');
   const worldDir = await worldDirFor(serverDir);
-  const file = path.join(worldDir, 'playerdata', `${uuid}.dat`);
+  const resolved = await resolvePlayerFile(worldDir, 'data', `${uuid}.dat`);
+  const file = resolved.file;
   let root;
   try {
     root = await readNbtFile(file);

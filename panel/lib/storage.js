@@ -204,6 +204,7 @@ async function getStorageUsage(serverDir, dataDir) {
     plugins: 0,
     logs: 0,
     backups: 0,
+    snapshots: 0,
     panel: 0,
     other: 0,
   };
@@ -237,12 +238,14 @@ async function getStorageUsage(serverDir, dataDir) {
     let files = 0;
     if (stat.isDirectory()) {
       if (entry.name === '.panel') {
-        // Count panel data separately so backups are explicit.
+        // Count panel backups and software snapshots separately so storage is transparent.
         const backupStats = await dirStats(path.join(full, 'backups')).catch(() => ({ bytes: 0, files: 0 }));
+        const snapStats = await dirStats(path.join(full, 'snapshots')).catch(() => ({ bytes: 0, files: 0 }));
         breakdown.backups += backupStats.bytes;
+        breakdown.snapshots += snapStats.bytes;
         const rest = await dirStats(full).catch(() => ({ bytes: 0, files: 0 }));
         bytes = rest.bytes;
-        breakdown.panel += Math.max(0, rest.bytes - backupStats.bytes);
+        breakdown.panel += Math.max(0, rest.bytes - backupStats.bytes - snapStats.bytes);
         files = rest.files;
         totalBytes += rest.bytes;
         totalFiles += rest.files;
@@ -301,29 +304,74 @@ async function getStorageUsage(serverDir, dataDir) {
 }
 
 async function cleanTemp(dataDir, olderThanHours) {
-  const tmpDir = path.join(dataDir, 'tmp');
   let removed = 0;
   let freedBytes = 0;
-  let entries;
-  try {
-    entries = await fsp.readdir(tmpDir, { withFileTypes: true });
-  } catch {
-    return { removed: 0, freedBytes: 0 };
-  }
   const cutoff = olderThanHours > 0 ? Date.now() - olderThanHours * 3600 * 1000 : 0;
-  for (const entry of entries) {
-    const full = path.join(tmpDir, entry.name);
+
+  // Sweep tmp/ and abandoned staging/ (interrupted modpack/version downloads)
+  for (const sub of ['tmp', 'staging']) {
+    const dir = path.join(dataDir, sub);
+    let entries;
     try {
-      const stat = await fsp.lstat(full);
-      if (cutoff && stat.mtimeMs > cutoff) continue;
-      const before = entry.isDirectory() ? (await dirStats(full)).bytes : stat.size;
-      await fsp.rm(full, { recursive: true, force: true });
-      removed++;
-      freedBytes += before;
+      entries = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
-      /* ignore */
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      try {
+        const stat = await fsp.lstat(full);
+        if (cutoff && stat.mtimeMs > cutoff) continue;
+        const before = entry.isDirectory() ? (await dirStats(full)).bytes : stat.size;
+        await fsp.rm(full, { recursive: true, force: true });
+        removed++;
+        freedBytes += before;
+      } catch {
+        /* ignore */
+      }
     }
   }
+
+  // Cap cached vanilla texture versions (keep newest 2) and player heads (keep newest 500)
+  try {
+    const vDir = path.join(dataDir, 'cache', 'vanilla');
+    const vEnts = await fsp.readdir(vDir, { withFileTypes: true });
+    const dirs = [];
+    for (const e of vEnts) {
+      if (!e.isDirectory()) continue;
+      const p = path.join(vDir, e.name);
+      const st = await fsp.stat(p).catch(() => null);
+      if (st) dirs.push({ p, mtimeMs: st.mtimeMs });
+    }
+    dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of dirs.slice(2)) {
+      const before = (await dirStats(old.p)).bytes;
+      await fsp.rm(old.p, { recursive: true, force: true }).catch(() => {});
+      removed++;
+      freedBytes += before;
+    }
+  } catch { /* no vanilla cache yet */ }
+
+  try {
+    const hDir = path.join(dataDir, 'cache', 'heads');
+    const hEnts = await fsp.readdir(hDir, { withFileTypes: true });
+    if (hEnts.length > 500) {
+      const files = [];
+      for (const e of hEnts) {
+        if (!e.isFile()) continue;
+        const p = path.join(hDir, e.name);
+        const st = await fsp.stat(p).catch(() => null);
+        if (st) files.push({ p, mtimeMs: st.mtimeMs, size: st.size });
+      }
+      files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const old of files.slice(500)) {
+        await fsp.rm(old.p, { force: true }).catch(() => {});
+        removed++;
+        freedBytes += old.size;
+      }
+    }
+  } catch { /* no heads cache yet */ }
+
   return { removed, freedBytes };
 }
 
