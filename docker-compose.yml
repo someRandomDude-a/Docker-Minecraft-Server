@@ -2,20 +2,25 @@ services:
   minecraft-server:
     image: ghcr.io/somerandomdude-a/docker-minecraft-server:latest
     build: .
-    container_name: minecraft-server
+    container_name: ${PANEL_PAIR_ID:-minecraft-server}
     env_file:
       - .env
+    environment:
+      # Talk to the bundled least-privilege socket proxy instead of mounting
+      # the raw Docker socket in the main panel container.
+      DOCKER_HOST: ${PANEL_DOCKER_HOST:-tcp://docker-socket-proxy:2375}
+      DOCKER_PROXY_TOKEN: ${DOCKER_PROXY_TOKEN:-}
     ports:
       - "8080:8080"
       - "25565:25565/tcp"
       - "25565:25565/udp"
     volumes:
       - ./Server:/Server
-      # The panel talks to the Docker Engine API to manage one paired playit
-      # agent container per Minecraft server container. This socket is
-      # root-equivalent on the host — keep the panel password strong and only
-      # expose the panel over HTTPS / a trusted network.
-      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - default
+      - mcpanel-docker-proxy
+    depends_on:
+      - docker-socket-proxy
     labels:
       # Change PANEL_PAIR_ID if you run several copies of this stack on one host.
       mcpanel.pair: ${PANEL_PAIR_ID:-minecraft-server}
@@ -31,3 +36,31 @@ services:
           memory: 6G
         limits:
           memory: 8G
+
+  docker-socket-proxy:
+    # Same published image, different entrypoint. Only this service mounts the
+    # real Docker socket. It exposes a tiny, pair-scoped subset of the Docker
+    # API on an internal-only network.
+    image: ghcr.io/somerandomdude-a/docker-minecraft-server:latest
+    build: .
+    command: ["node", "/panel/docker-proxy.js"]
+    container_name: ${PANEL_PAIR_ID:-minecraft-server}-docker-proxy
+    environment:
+      PANEL_PAIR_ID: ${PANEL_PAIR_ID:-minecraft-server}
+      PLAYIT_IMAGE: ${PLAYIT_IMAGE:-ghcr.io/playit-cloud/playit-agent:latest}
+      DOCKER_PROXY_TOKEN: ${DOCKER_PROXY_TOKEN:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - mcpanel-docker-proxy
+    read_only: true
+    tmpfs:
+      - /tmp
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  mcpanel-docker-proxy:
+    internal: true

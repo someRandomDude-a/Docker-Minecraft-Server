@@ -4,59 +4,133 @@
  * Tiny zero-dependency Docker Engine API client.
  *
  * The panel uses this to manage the paired playit agent container that shares
- * this server container's network namespace. Everything talks to the local
- * Docker daemon over its Unix socket (or a named pipe on Windows for tests).
+ * this server container's network namespace. It can talk to Docker over:
+ *   - a Unix socket (default, or DOCKER_SOCKET / DOCKER_HOST=unix:///path)
+ *   - a TCP/HTTP(S) socket proxy (DOCKER_HOST=tcp://host:port or https://...)
+ *
+ * A socket proxy keeps the raw Docker socket out of the main panel container.
+ * When DOCKER_PROXY_TOKEN is set, its value is sent as X-Docker-Proxy-Token.
  */
 
+const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const os = require('os');
 const { httpError } = require('./util');
 
-const DOCKER_SOCKET = process.env.DOCKER_SOCKET || '/var/run/docker.sock';
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+function parseDockerEndpoint() {
+  const configured = String(process.env.DOCKER_HOST || '').trim();
+  const socketPath = process.env.DOCKER_SOCKET || '/var/run/docker.sock';
+  if (!configured) {
+    return { type: 'socket', socketPath, label: socketPath };
+  }
+  if (configured.startsWith('unix://')) {
+    const unixPath = configured.slice('unix://'.length);
+    if (!unixPath || unixPath.includes('\0')) {
+      return { type: 'invalid', label: configured, error: 'Invalid unix socket path in DOCKER_HOST' };
+    }
+    return { type: 'socket', socketPath: unixPath, label: configured };
+  }
+  let parsed;
+  try {
+    parsed = new URL(configured);
+  } catch {
+    return { type: 'invalid', label: configured, error: 'DOCKER_HOST is not a valid URL' };
+  }
+  const rawProtocol = parsed.protocol;
+  const protocol = rawProtocol === 'tcp:' ? 'http:' : rawProtocol;
+  if ((protocol !== 'http:' && protocol !== 'https:') || !parsed.hostname) {
+    return { type: 'invalid', label: configured, error: 'DOCKER_HOST must use unix://, tcp://, http:// or https://' };
+  }
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash || parsed.username || parsed.password) {
+    return { type: 'invalid', label: configured, error: 'DOCKER_HOST must not include credentials, a path, query or fragment' };
+  }
+  const defaultPort = rawProtocol === 'tcp:' ? 2375 : protocol === 'https:' ? 443 : 80;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { type: 'invalid', label: configured, error: 'DOCKER_HOST has an invalid port' };
+  }
+  const tls = {};
+  if (protocol === 'https:') {
+    try {
+      if (process.env.DOCKER_TLS_CA) tls.ca = fs.readFileSync(process.env.DOCKER_TLS_CA);
+      const cert = process.env.DOCKER_TLS_CERT;
+      const key = process.env.DOCKER_TLS_KEY;
+      if (cert || key) {
+        if (!cert || !key) {
+          return { type: 'invalid', label: configured, error: 'Set both DOCKER_TLS_CERT and DOCKER_TLS_KEY, or neither' };
+        }
+        tls.cert = fs.readFileSync(cert);
+        tls.key = fs.readFileSync(key);
+      }
+    } catch (err) {
+      return { type: 'invalid', label: configured, error: `Could not read Docker TLS files: ${err.message}` };
+    }
+  }
+  const label = `${protocol}//${parsed.hostname}:${port}`;
+  return { type: 'http', protocol, hostname: parsed.hostname, port, tls, label };
+}
+
+const ENDPOINT = parseDockerEndpoint();
+const DOCKER_ENDPOINT = ENDPOINT.label;
+const DOCKER_SOCKET = DOCKER_ENDPOINT; // backwards-compatible export for messages
+const DOCKER_PROXY_TOKEN = process.env.DOCKER_PROXY_TOKEN || '';
 
 function dockerRequest(method, apiPath, { body, timeoutMs = 20000, headers = {} } = {}) {
   return new Promise((resolve, reject) => {
+    if (ENDPOINT.type === 'invalid') {
+      reject(httpError(503, `Docker endpoint configuration is invalid: ${ENDPOINT.error}`));
+      return;
+    }
     const payload =
       body === undefined || body === null
         ? null
         : Buffer.isBuffer(body)
           ? body
           : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
-    const reqHeaders = { Host: 'docker', ...headers };
+    const reqHeaders = { ...headers };
+    if (ENDPOINT.type === 'socket') reqHeaders.Host = 'docker';
+    if (DOCKER_PROXY_TOKEN) reqHeaders['X-Docker-Proxy-Token'] = DOCKER_PROXY_TOKEN;
     if (payload) {
       reqHeaders['Content-Type'] = reqHeaders['Content-Type'] || 'application/json';
       reqHeaders['Content-Length'] = payload.length;
     }
-    const req = http.request(
-      {
-        socketPath: DOCKER_SOCKET,
-        path: apiPath,
-        method,
-        headers: reqHeaders,
-      },
-      (res) => {
-        const chunks = [];
-        let total = 0;
-        let tooLarge = false;
-        res.on('data', (chunk) => {
-          if (tooLarge) return;
-          total += chunk.length;
-          if (total > MAX_RESPONSE_BYTES) {
-            tooLarge = true;
-            req.destroy();
-            reject(httpError(502, 'Docker API response is too large'));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('end', () => {
-          if (tooLarge) return;
-          resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks, total) });
-        });
-        res.on('error', reject);
-      }
-    );
+    const options =
+      ENDPOINT.type === 'socket'
+        ? { socketPath: ENDPOINT.socketPath, path: apiPath, method, headers: reqHeaders }
+        : {
+            protocol: ENDPOINT.protocol,
+            hostname: ENDPOINT.hostname,
+            port: ENDPOINT.port,
+            path: apiPath,
+            method,
+            headers: reqHeaders,
+            ...ENDPOINT.tls,
+          };
+    const transport = ENDPOINT.type === 'http' && ENDPOINT.protocol === 'https:' ? https : http;
+    const req = transport.request(options, (res) => {
+      const chunks = [];
+      let total = 0;
+      let tooLarge = false;
+      res.on('data', (chunk) => {
+        if (tooLarge) return;
+        total += chunk.length;
+        if (total > MAX_RESPONSE_BYTES) {
+          tooLarge = true;
+          req.destroy();
+          reject(httpError(502, 'Docker API response is too large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (tooLarge) return;
+        resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks, total) });
+      });
+      res.on('error', reject);
+    });
     req.setTimeout(timeoutMs, () => {
       req.destroy(Object.assign(new Error('Docker API request timed out'), { code: 'ETIMEDOUT' }));
     });
@@ -290,6 +364,7 @@ async function updateContainer(id, { memoryBytes, nanoCpus } = {}) {
 }
 
 module.exports = {
+  DOCKER_ENDPOINT,
   DOCKER_SOCKET,
   dockerRequest,
   available,

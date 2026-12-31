@@ -334,7 +334,7 @@ class PlayitManager {
       return {
         dockerAvailable: false,
         canManage: false,
-        reason: `Docker socket is not available (${docker.DOCKER_SOCKET}). Mount /var/run/docker.sock to let the panel manage the paired playit container.`,
+        reason: `Docker socket or proxy is not available (${docker.DOCKER_ENDPOINT}). Check the bundled docker-socket-proxy service or your DOCKER_HOST configuration.`,
       };
     }
     const self = await docker.getSelfContainer();
@@ -346,7 +346,9 @@ class PlayitManager {
       };
     }
     const labels = (self.Config && self.Config.Labels) || {};
-    const pairId = String(labels['mcpanel.pair'] || process.env.PLAYIT_PAIR_ID || `srv-${String(self.Id).slice(0, 12)}`).replace(/[^A-Za-z0-9_.-]/g, '-');
+    const pairId = String(
+      labels['mcpanel.pair'] || process.env.PANEL_PAIR_ID || process.env.PLAYIT_PAIR_ID || `srv-${String(self.Id).slice(0, 12)}`
+    ).replace(/[^A-Za-z0-9_.-]/g, '-');
     const volumeName = String(labels['mcpanel.playit.volume'] || `mcpanel-playit-${pairId}-data`).replace(/[^A-Za-z0-9_.-]/g, '-');
     const containerName = String(labels['mcpanel.playit.container'] || `mcpanel-playit-${pairId}`).replace(/[^A-Za-z0-9_.-]/g, '-');
     const serverName = labels['mcpanel.server.name'] || (self.Name ? String(self.Name).replace(/^\//, '') : 'minecraft-server');
