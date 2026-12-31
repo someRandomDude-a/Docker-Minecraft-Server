@@ -1,0 +1,272 @@
+'use strict';
+
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const crypto = require('crypto');
+const { ensureDir, readJson, writeJson, atomicWrite, safeEqual, httpError } = require('./util');
+
+const COOKIE_NAME = 'mcpanel_session';
+const SCRYPT = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_BLOCK_MS = 15 * 60 * 1000;
+const MAX_FAILURES = 5;
+
+function parseCookies(header) {
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function scrypt(password, salt) {
+  return crypto.scryptSync(String(password), salt, 64, SCRYPT);
+}
+
+class Auth {
+  constructor(config) {
+    this.dataDir = config.dataDir;
+    this.username = config.username || 'admin';
+    this.sessionMs = (config.sessionHours || 24) * 3600 * 1000;
+    this.forceSecure = config.secureCookie === 'true' || config.secureCookie === '1';
+    this.authFile = path.join(this.dataDir, 'auth.json');
+    this.secretFile = path.join(this.dataDir, 'session.secret');
+    this.initialPasswordFile = path.join(this.dataDir, 'initial-password.txt');
+    this.secret = null;
+    this.salt = null;
+    this.hash = null;
+    this.revoked = new Map();
+    this.loginAttempts = new Map();
+    this.generatedPassword = null;
+    this.envPassword = config.password || null;
+  }
+
+  async init() {
+    await ensureDir(this.dataDir);
+    let stored = await readJson(this.authFile, null).catch(() => null);
+    if (!stored || typeof stored.hash !== 'string' || typeof stored.salt !== 'string') stored = null;
+
+    if (this.envPassword) {
+      // Keep the stored hash stable across restarts when the env password is unchanged.
+      if (stored) {
+        const candidate = scrypt(this.envPassword, stored.salt);
+        const expected = Buffer.from(stored.hash, 'hex');
+        if (expected.length === candidate.length && crypto.timingSafeEqual(candidate, expected)) {
+          this.salt = stored.salt;
+          this.hash = stored.hash;
+        }
+      }
+      if (!this.hash) {
+        this.salt = crypto.randomBytes(16).toString('hex');
+        this.hash = scrypt(this.envPassword, this.salt).toString('hex');
+        await writeJson(this.authFile, { salt: this.salt, hash: this.hash, updatedAt: new Date().toISOString() });
+        await fsp.rm(this.initialPasswordFile, { force: true }).catch(() => {});
+      }
+    } else if (stored) {
+      this.salt = stored.salt;
+      this.hash = stored.hash;
+    } else {
+      this.salt = crypto.randomBytes(16).toString('hex');
+      this.generatedPassword = crypto.randomBytes(18).toString('base64url');
+      this.hash = scrypt(this.generatedPassword, this.salt).toString('hex');
+      await writeJson(this.authFile, { salt: this.salt, hash: this.hash, updatedAt: new Date().toISOString() });
+      await atomicWrite(
+        this.initialPasswordFile,
+        `username=${this.username}\npassword=${this.generatedPassword}\n\n` +
+          'This file was generated because PANEL_PASSWORD was not set.\n' +
+          'Set PANEL_PASSWORD in .env and delete this file after logging in.\n',
+        0o600
+      );
+    }
+
+    let secret = null;
+    try {
+      secret = (await fsp.readFile(this.secretFile, 'utf8')).trim();
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    if (!secret || secret.length < 32) {
+      secret = crypto.randomBytes(48).toString('base64url');
+      await atomicWrite(this.secretFile, secret + '\n', 0o600);
+    }
+    this.secret = secret;
+  }
+
+  get signingKey() {
+    return crypto
+      .createHmac('sha256', this.secret)
+      .update(`session:${this.username}:${this.salt}:${this.hash}`)
+      .digest();
+  }
+
+  sign(payloadB64) {
+    return crypto.createHmac('sha256', this.signingKey).update(payloadB64).digest('base64url');
+  }
+
+  csrfFor(token) {
+    return crypto.createHmac('sha256', this.signingKey).update(`csrf:${token}`).digest('hex');
+  }
+
+  checkCredentials(username, password) {
+    const userOk = safeEqual(username, this.username);
+    let passOk = false;
+    try {
+      const candidate = scrypt(password, this.salt);
+      const expected = Buffer.from(this.hash, 'hex');
+      passOk = expected.length === candidate.length && crypto.timingSafeEqual(candidate, expected);
+    } catch {
+      passOk = false;
+    }
+    return userOk && passOk;
+  }
+
+  isSecureRequest(req) {
+    if (this.forceSecure) return true;
+    if (req.socket && req.socket.encrypted) return true;
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    return proto === 'https';
+  }
+
+  cookieHeader(req, token, maxAgeSec) {
+    const parts = [
+      `${COOKIE_NAME}=${encodeURIComponent(token)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Strict',
+      `Max-Age=${maxAgeSec}`,
+    ];
+    if (maxAgeSec <= 0) parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+    if (this.isSecureRequest(req)) parts.push('Secure');
+    return parts.join('; ');
+  }
+
+  issueSession(req) {
+    const now = Date.now();
+    const payload = {
+      sub: this.username,
+      iat: now,
+      exp: now + this.sessionMs,
+      jti: crypto.randomBytes(12).toString('hex'),
+    };
+    const b64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const token = `${b64}.${this.sign(b64)}`;
+    return {
+      token,
+      cookie: this.cookieHeader(req, token, Math.floor(this.sessionMs / 1000)),
+      csrf: this.csrfFor(token),
+      expiresAt: payload.exp,
+    };
+  }
+
+  clearCookie(req) {
+    return this.cookieHeader(req, '', 0);
+  }
+
+  verifyToken(token) {
+    if (typeof token !== 'string' || token.length > 4096) return null;
+    const dot = token.indexOf('.');
+    if (dot <= 0) return null;
+    const b64 = token.slice(0, dot);
+    const sig = token.slice(dot + 1);
+    const expected = this.sign(b64);
+    if (!safeEqual(sig, expected)) return null;
+    let payload;
+    try {
+      payload = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
+    } catch {
+      return null;
+    }
+    if (!payload || payload.sub !== this.username) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= Date.now()) return null;
+    if (this.revoked.has(payload.jti)) return null;
+    return payload;
+  }
+
+  authenticate(req) {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[COOKIE_NAME];
+    if (!token) return null;
+    const payload = this.verifyToken(token);
+    if (!payload) return null;
+    return { token, payload, csrf: this.csrfFor(token) };
+  }
+
+  logout(req) {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[COOKIE_NAME];
+    if (!token) return;
+    const payload = this.verifyToken(token);
+    if (payload) {
+      this.revoked.set(payload.jti, payload.exp);
+      // Opportunistic cleanup of expired revocations.
+      if (this.revoked.size > 500) {
+        const now = Date.now();
+        for (const [jti, exp] of this.revoked) if (exp <= now) this.revoked.delete(jti);
+      }
+    }
+  }
+
+  // --- Login rate limiting (per client IP) ---
+  clientIp(req) {
+    const ip = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
+    return ip.replace(/^::ffff:/, '');
+  }
+
+  loginBlocked(ip) {
+    const entry = this.loginAttempts.get(ip);
+    if (!entry) return 0;
+    const now = Date.now();
+    if (entry.blockedUntil && entry.blockedUntil > now) return entry.blockedUntil - now;
+    if (now - entry.firstAt > LOGIN_WINDOW_MS) {
+      this.loginAttempts.delete(ip);
+      return 0;
+    }
+    return 0;
+  }
+
+  recordLoginFailure(ip) {
+    const now = Date.now();
+    let entry = this.loginAttempts.get(ip);
+    if (!entry || now - entry.firstAt > LOGIN_WINDOW_MS) {
+      entry = { failures: 0, firstAt: now, blockedUntil: 0 };
+    }
+    entry.failures += 1;
+    if (entry.failures >= MAX_FAILURES) entry.blockedUntil = now + LOGIN_BLOCK_MS;
+    this.loginAttempts.set(ip, entry);
+    if (this.loginAttempts.size > 2000) {
+      for (const [key, val] of this.loginAttempts) {
+        if (val.blockedUntil < now && now - val.firstAt > LOGIN_WINDOW_MS) this.loginAttempts.delete(key);
+      }
+    }
+  }
+
+  resetLoginFailures(ip) {
+    this.loginAttempts.delete(ip);
+  }
+
+  requireAuth(req) {
+    const session = this.authenticate(req);
+    if (!session) throw httpError(401, 'Authentication required');
+    return session;
+  }
+
+  requireCsrf(req, session) {
+    const supplied = req.headers['x-csrf-token'];
+    if (typeof supplied !== 'string' || !safeEqual(supplied, session.csrf)) {
+      throw httpError(403, 'Invalid CSRF token');
+    }
+  }
+}
+
+module.exports = { Auth, parseCookies, COOKIE_NAME };

@@ -1,0 +1,33 @@
+services:
+  minecraft-server:
+    image: ghcr.io/somerandomdude-a/docker-minecraft-server:latest
+    build: .
+    container_name: minecraft-server
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+      - "25565:25565/tcp"
+      - "25565:25565/udp"
+    volumes:
+      - ./Server:/Server
+      # The panel talks to the Docker Engine API to manage one paired playit
+      # agent container per Minecraft server container. This socket is
+      # root-equivalent on the host — keep the panel password strong and only
+      # expose the panel over HTTPS / a trusted network.
+      - /var/run/docker.sock:/var/run/docker.sock
+    labels:
+      # Change PANEL_PAIR_ID if you run several copies of this stack on one host.
+      mcpanel.pair: ${PANEL_PAIR_ID:-minecraft-server}
+      mcpanel.server.name: ${PANEL_PAIR_ID:-minecraft-server}
+      mcpanel.playit.container: mcpanel-playit-${PANEL_PAIR_ID:-minecraft-server}
+      mcpanel.playit.volume: mcpanel-playit-${PANEL_PAIR_ID:-minecraft-server}-data
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 90s
+    deploy:
+      resources:
+        reservations:
+          memory: 6G
+        limits:
+          memory: 8G

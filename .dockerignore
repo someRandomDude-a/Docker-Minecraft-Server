@@ -1,0 +1,7 @@
+.git
+.github
+.env
+.env.*
+Server
+panel/node_modules
+*.md
