@@ -31,6 +31,12 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: 90s
+    # Keep container stdout/stderr logs bounded on disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     deploy:
       resources:
         reservations:
@@ -66,6 +72,11 @@ services:
     networks:
       - mcpanel-docker-proxy
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     security_opt:
       - no-new-privileges:true
 

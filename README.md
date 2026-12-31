@@ -19,7 +19,7 @@ Runs a Minecraft Java server in Docker with a built-in, zero-dependency web mana
 1. Create `.env` from `.env.example` and set at least a strong panel password:
 
    ```env
-   JAVA_FLAGS=-XX:+UseZGC -XX:+ZGenerational -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:+PerfDisableSharedMem
+   JAVA_FLAGS=-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90 -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1 -XX:+ExitOnOutOfMemoryError
    PANEL_USERNAME=admin
    PANEL_PASSWORD=replace-with-a-long-random-password
    ```
@@ -30,7 +30,7 @@ Runs a Minecraft Java server in Docker with a built-in, zero-dependency web mana
 
 2. Create the `./Server` folder and put your server files inside (or upload an existing server archive from **Backups**). The default launcher is `Server/server-launch.jar` (one argument per line in `Server/.panel/launch.args` overrides this after using the panel's **Version** tab). Worlds, `mods/`, configs and logs are kept across updates.
 
-3. Adjust the memory `reservations` / `limits` in `docker-compose.yml` for your host. `start.sh` sizes the JVM heap automatically from the container limit (75% max heap, 25% of that as initial heap).
+3. Adjust the memory `reservations` / `limits` in `docker-compose.yml` for your host. `start.sh` sizes the JVM heap automatically from the container limit (75% max heap, 25% of that as initial heap) so the JVM, panel, playit agent and OS page cache keep headroom. The Compose stack also rotates container logs (`10 MB × 3` for the main container, `5 MB × 2` for the proxy) so Docker JSON logs cannot grow without bound.
 
 4. Pull the prebuilt image and start (or use `docker compose up -d --build` to build locally from source):
 
@@ -39,7 +39,7 @@ Runs a Minecraft Java server in Docker with a built-in, zero-dependency web mana
    docker compose up -d
    ```
 
-   The published image is `ghcr.io/somerandomdude-a/docker-minecraft-server:latest` (linux/amd64 and linux/arm64). To pin a release, use e.g. `ghcr.io/somerandomdude-a/docker-minecraft-server:1.1.1`.
+   The published image is `ghcr.io/somerandomdude-a/docker-minecraft-server:latest` (linux/amd64 and linux/arm64). To pin a release, use e.g. `ghcr.io/somerandomdude-a/docker-minecraft-server:1.1.2`.
 
 5. Open the panel at `http://<server-ip>:8080` and sign in with `PANEL_USERNAME` / `PANEL_PASSWORD`.
 
@@ -56,6 +56,13 @@ The Minecraft server is available directly at `localhost:25565` on the host (TCP
 - **Players** — player directory/inspector, live actions, whitelist, operators and bans.
 - **Network** — playit account linking, paired agent container controls, tunnels, network defaults and agent logs.
 - **Backups** — create/download/restore/delete backups, storage usage and limits, scheduled backups, cleanup, and server import.
+
+## Performance & resource tuning
+
+- **JVM defaults** — `start.sh` and `.env.example` use a tuned G1GC flag set for Minecraft (parallel reference processing, larger young generation, 200 ms pause target, `PerfDisableSharedMem`, `ExitOnOutOfMemoryError`) instead of ZGC. `AlwaysPreTouch` is intentionally left out: it commits the whole heap up front, which increases idle RAM and startup time. `-Xms`/`-Xmx` are calculated from the container memory limit; you can still override all other flags with `JAVA_FLAGS` in `.env`.
+- **Container memory** — the default Compose limit is 8 GB (6 GB JVM heap plus headroom). Size it to your modpack/server and host; avoid giving the JVM nearly all container memory. The panel runs inside the same container with Node's old-space capped at 256 MB, so it stays a small neighbour.
+- **Panel overhead** — the backend is zero-dependency Node.js and the UI is static vanilla JS/CSS. Live updates use SSE; status/system polling is every 10 seconds (paused while the tab is hidden). Static assets are cached in memory, gzip-compressed and ETagged. Player NBT files are cached by file stat so opening/refreshing the Players view does not re-decompress every player on every poll. Skins are cached server-side for 6 hours, and backups use gzip level 4 to reduce CPU spikes while a server is running.
+- **Minecraft-side** — most tick performance comes from server settings and software: lower `view-distance`/`simulation-distance`, use Paper or performance mods (e.g. Lithium/FerriteCore/Spark on Fabric/NeoForge), keep the world on fast local storage, and schedule automatic backups for quieter periods (a backup briefly pauses world saves). The panel also surfaces TPS when the server logs it.
 
 ## Remote access & HTTPS
 
@@ -154,7 +161,7 @@ If you do not want to run a proxy, you can remove the proxy service and `DOCKER_
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SECRET_KEY` | — | Optional legacy playit agent key. Imported once into managed playit state; linking from the panel is preferred. |
-| `JAVA_FLAGS` | `-XX:+UseG1GC -XX:MaxGCPauseMillis=200` | JVM flags passed to `java`. `-Xms`/`-Xmx` are stripped and calculated by `start.sh`. |
+| `JAVA_FLAGS` | Tuned G1GC set (see `.env.example`) | JVM flags passed to `java`. `-Xms`/`-Xmx` are stripped and calculated by `start.sh`. |
 | `PANEL_USERNAME` | `admin` | Panel login username. |
 | `PANEL_PASSWORD` | — (generated) | Panel password. Stored only as a scrypt hash in `Server/.panel/auth.json`. |
 | `PANEL_PORT` | `8080` | Panel HTTP port. |

@@ -20,4 +20,5 @@ WORKDIR /Server
 
 EXPOSE 25565 8080
 
-CMD ["node", "/panel/server.js"]
+# Cap the panel's old-space growth so it stays a small neighbour of the JVM.
+CMD ["node", "--max-old-space-size=256", "/panel/server.js"]

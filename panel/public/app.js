@@ -152,6 +152,7 @@
     cfgTab: 'guided',
     cfgRestartRequired: false,
     playersData: null,
+    lastPlayersLoadAt: 0,
     settingsSummary: null,
     playit: null,
     playitLoading: false,
@@ -407,9 +408,8 @@
     initModLoaderSelects();
     setView('overview');
     connectEvents();
-    refreshStatus();
     if (state.pollTimer) clearInterval(state.pollTimer);
-    state.pollTimer = setInterval(() => { if (!document.hidden) refreshStatus(); }, 5000);
+    state.pollTimer = setInterval(() => { if (!document.hidden) refreshStatus(); }, 10000);
     if (state.clockTimer) clearInterval(state.clockTimer);
     state.clockTimer = setInterval(tickClock, 1000);
     pushActivity('Connected to panel.', 'info');
@@ -529,6 +529,7 @@
           renderOverviewPlayers();
           renderHero();
           renderPlayersView();
+          if (state.view === 'players') loadPlayers().catch(() => {});
         }
         break;
       case 'tps':
@@ -690,7 +691,12 @@
       const data = await api('GET', '/api/status');
       if (data) applyStatusData(data);
       await ensureSettingsSummary();
-      if (state.view === 'overview' || state.view === 'players') loadPlayers().catch(() => {});
+      // The overview only needs online names from /api/status. The player
+      // directory scans world data, so refresh it only while that view is open
+      // and at a slow cadence (explicit actions still trigger an immediate load).
+      if (state.view === 'players' && Date.now() - state.lastPlayersLoadAt > 30000) {
+        loadPlayers().catch(() => {});
+      }
     } catch (err) {
       if (err.status !== 401) console.warn('[panel] status refresh failed:', err.message);
     }
@@ -1981,6 +1987,7 @@
   // ---------------------------------------------------------------------------
   async function loadPlayers() {
     try {
+      state.lastPlayersLoadAt = Date.now();
       const data = await api('GET', '/api/players');
       state.playersData = data;
       if (Array.isArray(data.online)) state.players = data.online;
@@ -3461,6 +3468,10 @@
 
     const logoutBtn = $('#logout-btn');
     if (logoutBtn) logoutBtn.addEventListener('click', logout);
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.user) refreshStatus();
+    });
 
     for (const nav of $$('.nav-item')) {
       nav.addEventListener('click', () => setView(nav.dataset.view));

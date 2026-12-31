@@ -35,6 +35,14 @@ const PLAYER_NAME_RE = /^[A-Za-z0-9_]{1,16}$/;
 const RESOURCE_ID_RE = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
 const DIMENSION_RE = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
 
+// Directory scans can involve hundreds of playerdata files. Cache the parsed
+// summaries and name maps, validating them against file stats on each call so
+// repeated panel refreshes do not re-read and decompress every NBT file.
+const nameMapCache = new Map();
+const dataSummaryCache = new Map();
+const DATA_CACHE_PRUNE_THRESHOLD = 10000;
+const DATA_CACHE_KEEP_AFTER_PRUNE = 5000;
+
 const EFFECT_NAMES = {
   1: 'speed',
   2: 'slowness',
@@ -408,6 +416,19 @@ function readSpawn(root, dimension) {
 // ---------- directory ----------
 
 async function loadNameMaps(serverDir) {
+  const sourceFiles = ['usercache.json', 'whitelist.json', 'ops.json', 'banned-players.json', 'server.properties'];
+  let signature = '';
+  for (const name of sourceFiles) {
+    try {
+      const st = await fsp.stat(path.join(serverDir, name));
+      signature += `${name}:${st.mtimeMs}:${st.ctimeMs}:${st.size};`;
+    } catch {
+      signature += `${name}:missing;`;
+    }
+  }
+  const cached = nameMapCache.get(serverDir);
+  if (cached && cached.signature === signature) return cached.value;
+
   const byUuid = new Map();
   const byName = new Map();
   const add = (uuidRaw, nameRaw) => {
@@ -433,7 +454,9 @@ async function loadNameMaps(serverDir) {
   } catch {
     /* default online */
   }
-  return { byUuid, byName, onlineMode };
+  const value = { byUuid, byName, onlineMode };
+  nameMapCache.set(serverDir, { signature, value });
+  return value;
 }
 
 async function listPlayerDataFiles(worldDir) {
@@ -452,6 +475,39 @@ async function listPlayerDataFiles(worldDir) {
     out.push({ uuid, file: path.join(dir, ent.name) });
   }
   return out;
+}
+
+async function readPlayerSummary(file) {
+  let stat;
+  try {
+    stat = await fsp.stat(file);
+  } catch {
+    dataSummaryCache.delete(file);
+    return null;
+  }
+  const cached = dataSummaryCache.get(file);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.size === stat.size) {
+    return cached;
+  }
+  const entry = {
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    lastSeen: stat.mtime.toISOString(),
+    summary: null,
+    tagUuid: null,
+    error: null,
+  };
+  try {
+    const root = await readNbtFile(file);
+    entry.summary = await summarizeDataFile(root);
+    entry.tagUuid = uuidFromNbt(root);
+  } catch (err) {
+    dataSummaryCache.delete(file);
+    entry.error = err.message;
+  }
+  if (!entry.error) dataSummaryCache.set(file, entry);
+  return entry;
 }
 
 async function summarizeDataFile(root) {
@@ -497,13 +553,14 @@ async function listPlayers(serverDir, options = {}) {
   };
 
   // Names known from caches / permission lists.
+  const nameToUuid = new Map(maps.byName);
   for (const [uuid, name] of maps.byUuid) ensure(uuid, name, true);
   if (!maps.onlineMode) {
     const knownNames = new Map();
     for (const name of maps.byUuid.values()) knownNames.set(name.toLowerCase(), name);
     for (const [lower, name] of knownNames) {
       const uuid = offlineUuid(name);
-      maps.byName.set(lower, uuid);
+      nameToUuid.set(lower, uuid);
       ensure(uuid, name, true);
     }
   }
@@ -512,24 +569,26 @@ async function listPlayers(serverDir, options = {}) {
     let e = entries.get(uuid);
     if (!e) e = ensure(uuid, null, false);
     e.hasData = true;
-    try {
-      const stat = await fsp.stat(file);
-      e.lastSeen = stat.mtime.toISOString();
-    } catch {
-      /* ignore */
+    const cached = await readPlayerSummary(file);
+    if (!cached) continue;
+    e.lastSeen = cached.lastSeen;
+    if (cached.error) {
+      e.dataError = cached.error;
+      continue;
     }
-    try {
-      const root = await readNbtFile(file);
-      Object.assign(e, await summarizeDataFile(root));
-      const tagUuid = uuidFromNbt(root);
-      if (tagUuid && tagUuid !== uuid) e.tagUuid = tagUuid;
-    } catch (err) {
-      e.dataError = err.message;
+    Object.assign(e, cached.summary);
+    if (cached.tagUuid && cached.tagUuid !== uuid) e.tagUuid = cached.tagUuid;
+  }
+  if (dataSummaryCache.size > DATA_CACHE_PRUNE_THRESHOLD) {
+    const current = new Set(files.map((f) => f.file));
+    for (const file of dataSummaryCache.keys()) {
+      if (dataSummaryCache.size <= DATA_CACHE_KEEP_AFTER_PRUNE) break;
+      if (!current.has(file)) dataSummaryCache.delete(file);
     }
   }
   // Online players (including ones that have not joined before).
   for (const name of onlineNames) {
-    let uuid = maps.byName.get(name.toLowerCase()) || null;
+    let uuid = nameToUuid.get(name.toLowerCase()) || null;
     if (!uuid && !maps.onlineMode) uuid = offlineUuid(name);
     if (!uuid) {
       entries.set(`online:${name.toLowerCase()}`, {

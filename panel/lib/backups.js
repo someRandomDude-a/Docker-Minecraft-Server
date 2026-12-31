@@ -220,7 +220,9 @@ async function createBackup(serverDir, dataDir, options = {}) {
       cb(null, chunk);
     },
   });
-  const gzip = zlib.createGzip({ level: 6 });
+  // Level 4 is noticeably lighter on CPU than level 6 while staying close in
+  // archive size, which reduces contention with a running Minecraft server.
+  const gzip = zlib.createGzip({ level: 4 });
   counter.pipe(gzip).pipe(out);
 
   const write = async (buf) => {

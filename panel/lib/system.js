@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 
 let lastCpuSample = null;
+const CPU_COUNT = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
 
 async function readFirst(...files) {
   for (const file of files) {
@@ -63,7 +64,7 @@ async function getProcessInfo(pid) {
         // Linux USER_HZ is 100 on virtually all systems.
         const deltaTicks = Math.max(0, ticks - lastCpuSample.ticks);
         const deltaMs = now - lastCpuSample.time;
-        cpuPercent = Math.min(100 * os.cpus().length, (deltaTicks / 100 / (deltaMs / 1000)) * 100);
+        cpuPercent = Math.min(100 * CPU_COUNT, (deltaTicks / 100 / (deltaMs / 1000)) * 100);
       }
       lastCpuSample = { pid, ticks, time: now };
     }
@@ -122,7 +123,7 @@ async function getSystemInfo(serverDir, pid) {
     memory,
     process: processInfo,
     disk,
-    cpuCount: os.cpus().length,
+    cpuCount: CPU_COUNT,
     loadAvg: os.loadavg ? os.loadavg().map((n) => Math.round(n * 100) / 100) : [],
     hostUptimeSec: Math.floor(os.uptime()),
   };

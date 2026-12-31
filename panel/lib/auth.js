@@ -104,10 +104,13 @@ class Auth {
   }
 
   get signingKey() {
-    return crypto
-      .createHmac('sha256', this.secret)
-      .update(`session:${this.username}:${this.salt}:${this.hash}`)
-      .digest();
+    if (!this._signingKey) {
+      this._signingKey = crypto
+        .createHmac('sha256', this.secret)
+        .update(`session:${this.username}:${this.salt}:${this.hash}`)
+        .digest();
+    }
+    return this._signingKey;
   }
 
   sign(payloadB64) {

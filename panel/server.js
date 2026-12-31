@@ -5,6 +5,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const { Auth } = require('./lib/auth');
 const { ProcessManager } = require('./lib/minecraft');
@@ -28,7 +29,7 @@ const BIND = process.env.PANEL_BIND || '0.0.0.0';
 const START_SCRIPT = process.env.PANEL_START_SCRIPT || '/start.sh';
 const AUTO_START = process.env.PANEL_AUTO_START !== 'false';
 const AUTO_RESTART = process.env.PANEL_AUTO_RESTART !== 'false';
-const PANEL_VERSION = '1.1.1';
+const PANEL_VERSION = '1.1.2';
 const MAX_BODY_BYTES = 256 * 1024;
 
 const auth = new Auth({
@@ -54,6 +55,9 @@ const playit = new PlayitManager({
 
 const lock = new AsyncLock();
 const sseClients = new Set();
+const skinCache = new Map();
+const SKIN_CACHE_TTL_MS = 6 * 3600 * 1000;
+const SKIN_CACHE_MAX = 256;
 const jobs = new Map();
 let activeJobId = null;
 let nextAutoBackupAt = null;
@@ -342,18 +346,47 @@ const STATIC_FILES = {
   '/favicon.svg': { file: 'favicon.svg', type: 'image/svg+xml', cache: 'public, max-age=86400' },
 };
 
+const staticAssetCache = new Map();
+
+async function loadStaticAsset(entry) {
+  let asset = staticAssetCache.get(entry.file);
+  if (asset) return asset;
+  const data = await fsp.readFile(path.join(PUBLIC_DIR, entry.file));
+  const compressible = /^(?:text\/|image\/svg\+xml|application\/(?:javascript|json))/.test(entry.type);
+  asset = {
+    data,
+    gzip: compressible && data.length >= 1024 ? zlib.gzipSync(data, { level: 6 }) : null,
+    etag: `"${crypto.createHash('sha1').update(data).digest('base64url')}"`,
+  };
+  staticAssetCache.set(entry.file, asset);
+  return asset;
+}
+
 async function serveStatic(req, res, pathname) {
   const entry = STATIC_FILES[pathname];
   if (!entry) return false;
   try {
-    const data = await fsp.readFile(path.join(PUBLIC_DIR, entry.file));
-    res.writeHead(200, {
+    const asset = await loadStaticAsset(entry);
+    const headers = {
       'Content-Type': entry.type,
       'Cache-Control': entry.cache,
-      'Content-Length': data.length,
-    });
+      ETag: asset.etag,
+      Vary: 'Accept-Encoding',
+    };
+    if (req.headers['if-none-match'] === asset.etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return true;
+    }
+    let body = asset.data;
+    if (asset.gzip && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+      headers['Content-Encoding'] = 'gzip';
+      body = asset.gzip;
+    }
+    headers['Content-Length'] = body.length;
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') res.end();
-    else res.end(data);
+    else res.end(body);
     return true;
   } catch {
     sendText(res, 404, 'Not found');
@@ -731,16 +764,25 @@ async function handleApi(req, res, url) {
   if (playerSkinMatch && method === 'GET') {
     const uuid = players.normalizeUuid(playerSkinMatch[1]);
     if (!uuid) throw httpError(400, 'Invalid player UUID');
-    const url = `https://mc-heads.net/avatar/${uuid}/64`;
-    const icon = await fetchBuffer(url, hostIs('mc-heads.net'), {
-      maxBytes: 512 * 1024,
-      timeoutMs: 9000,
-      accept: 'image/png,image/*',
-    });
-    const type = String(icon.contentType || '').split(';')[0].trim().toLowerCase();
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(type)) throw httpError(404, 'No skin available');
+    let icon = skinCache.get(uuid);
+    if (!icon || icon.expires <= Date.now()) {
+      const url = `https://mc-heads.net/avatar/${uuid}/64`;
+      const fetched = await fetchBuffer(url, hostIs('mc-heads.net'), {
+        maxBytes: 512 * 1024,
+        timeoutMs: 9000,
+        accept: 'image/png,image/*',
+      });
+      const type = String(fetched.contentType || '').split(';')[0].trim().toLowerCase();
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(type)) throw httpError(404, 'No skin available');
+      icon = { buffer: fetched.buffer, type, expires: Date.now() + SKIN_CACHE_TTL_MS };
+      if (skinCache.size >= SKIN_CACHE_MAX) {
+        const oldest = skinCache.keys().next().value;
+        if (oldest) skinCache.delete(oldest);
+      }
+      skinCache.set(uuid, icon);
+    }
     res.writeHead(200, {
-      'Content-Type': type,
+      'Content-Type': icon.type,
       'Cache-Control': 'private, max-age=3600',
       'Content-Security-Policy': "default-src 'none'; sandbox",
       'Content-Length': icon.buffer.length,

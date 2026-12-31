@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Default JVM flags
-JAVA_FLAGS="${JAVA_FLAGS:--XX:+UseG1GC -XX:MaxGCPauseMillis=200}"
+# Default JVM flags: G1GC tuned for Minecraft servers (Aikar-style), without
+# AlwaysPreTouch so idle memory stays lower. -Xms/-Xmx are added below.
+DEFAULT_JAVA_FLAGS="-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90 -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1 -XX:+ExitOnOutOfMemoryError"
+JAVA_FLAGS="${JAVA_FLAGS:-$DEFAULT_JAVA_FLAGS}"
 
 SERVER_DIR="${SERVER_DIR:-/Server}"
 cd "$SERVER_DIR"
@@ -52,6 +54,7 @@ JAVA_FLAGS_CLEAN=$(echo "$JAVA_FLAGS" | sed -E 's/-Xm[sx][[:space:]]*[^[:space:]
 # Build final JVM arguments
 read -ra JAVA_ARGS <<< "$JAVA_FLAGS_CLEAN"
 JAVA_ARGS+=("-Xms${xms_mb}M" "-Xmx${heap_mb}M")
+echo "JVM flags: ${JAVA_FLAGS_CLEAN}"
 
 # Server arguments come from the panel's launch file when present (one argument per line),
 # otherwise fall back to the original Fabric launcher command.
