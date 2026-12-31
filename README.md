@@ -10,7 +10,7 @@ Runs a Minecraft Java server in Docker with a built-in, zero-dependency web mana
 - **Server configuration** — categorized, searchable `server.properties` editor with labels, descriptions, validation and restart hints, plus a raw editor that preserves comments and unknown keys.
 - **Automatic EULA acceptance** — the panel keeps `eula=true` in `eula.txt` on boot, before starts, during installs, restores and imports. Set `PANEL_AUTO_ACCEPT_EULA=false` to opt out.
 - **Players** — clickable player cards with skin, coordinates, dimension, health, hunger and XP; a detail view with inventory, ender chest, effects, spawn, advancements and statistics; validated live actions with version-aware command syntax; and an offline NBT editor for gamemode, stats, position and clearing inventories. Offline edits require the server to be stopped and save a per-file backup in `.panel/player-backups/`.
-- **Playit.gg network** — link a playit account from the panel (device claim flow), create/import the agent key, start one paired `playit-agent` container per server sharing this container's network namespace, and manage tunnels (create/rename/local IP/port/enable/delete), automatic setup and agent logs. Docker access goes through a bundled least-privilege socket proxy so the main panel container never mounts `/var/run/docker.sock`.
+- **Playit.gg network** — link a playit account from the panel (device claim flow), create/import the agent key, start one paired `playit-agent` container per server sharing this container's network namespace, and manage tunnels (create/rename/local IP/port/enable/delete), automatic setup and agent logs. Docker access works through any off-the-shelf Docker socket proxy via `DOCKER_HOST`; the included Compose stack uses `tecnativa/docker-socket-proxy` and documents the exact permissions required.
 - **Backups & storage** — one-click world or full-server backups (streaming `.tar.gz`), restore with an automatic safety backup, scheduled backups, configurable quotas/limits/retention, storage usage breakdown, cleanup of temporary files and old logs, plus importing an existing `.tar.gz`/`.zip` server folder with a pre-import safety backup.
 - **Process supervisor** — starts `/start.sh` (the memory-aware JVM launcher), streams output, auto-restarts on crashes with backoff, and stops gracefully on container shutdown.
 
@@ -39,7 +39,7 @@ Runs a Minecraft Java server in Docker with a built-in, zero-dependency web mana
    docker compose up -d
    ```
 
-   The published image is `ghcr.io/somerandomdude-a/docker-minecraft-server:latest` (linux/amd64 and linux/arm64). To pin a release, use e.g. `ghcr.io/somerandomdude-a/docker-minecraft-server:1.1.0`.
+   The published image is `ghcr.io/somerandomdude-a/docker-minecraft-server:latest` (linux/amd64 and linux/arm64). To pin a release, use e.g. `ghcr.io/somerandomdude-a/docker-minecraft-server:1.1.1`.
 
 5. Open the panel at `http://<server-ip>:8080` and sign in with `PANEL_USERNAME` / `PANEL_PASSWORD`.
 
@@ -71,15 +71,37 @@ If you only want local access, set `PANEL_BIND=127.0.0.1` and use an SSH tunnel.
 
 ## Docker socket proxy
 
-Managing the paired playit container needs access to the Docker Engine API, but mounting `/var/run/docker.sock` directly into the main panel container is equivalent to giving the panel root access to the host. This stack therefore separates Docker access into a small companion service named `docker-socket-proxy`:
+Managing the paired playit container needs access to the Docker Engine API. Mounting `/var/run/docker.sock` directly into the main panel container gives it root-equivalent host access, so the included Compose setup puts an off-the-shelf socket proxy (`tecnativa/docker-socket-proxy`) in front of Docker instead:
 
-- `minecraft-server` (panel + Minecraft) **does not mount the Docker socket**. It reaches the proxy over an internal-only Compose network using `DOCKER_HOST=tcp://docker-socket-proxy:2375`.
-- `docker-socket-proxy` mounts `/var/run/docker.sock:ro` and runs `node /panel/docker-proxy.js` from the same image. It is not published to the host.
-- The proxy only allows the endpoints the panel uses (`_ping`, `version`, the configured playit image inspect/pull, this pair's server container inspect, and this pair's managed playit container inspect/create/start/stop/remove/logs). Everything else — exec, networks, volumes, builds, events, swarm, other images, other containers — is denied.
-- Container access is checked against the `mcpanel.pair` / `mcpanel.role=playit` labels and the expected playit container name. New containers are only accepted if they use the configured playit image, pair with the full ID of this pair's server container, mount only the pair's playit state volume, and set no privileged/dangerous options.
-- Set `DOCKER_PROXY_TOKEN` to a long random value to also require a shared secret header between the panel and the bundled proxy. This is optional because the internal Compose network is already isolated from other containers, but adds defense in depth.
+- `minecraft-server` (panel + Minecraft) does **not** mount the Docker socket. It reaches the proxy over an internal-only Compose network using `DOCKER_HOST=tcp://docker-socket-proxy:2375`.
+- `docker-socket-proxy` mounts `/var/run/docker.sock:ro` and publishes nothing to the host. It is a normal, unmodified third-party image; the panel has no custom proxy implementation.
+- The panel works with any proxy that exposes the Docker Engine API over TCP/HTTP(S): configure that proxy with the permissions below and point the panel at it with `DOCKER_HOST` (or `PANEL_DOCKER_HOST` in the included Compose file).
 
-The panel's Docker client also accepts a generic socket proxy through `DOCKER_HOST`. For example, if you prefer `tecnativa/docker-socket-proxy`:
+### Required Docker API permissions
+
+The panel only talks to the Docker Engine API for paired playit container management. Configure your proxy to allow these routes and deny everything else:
+
+| Capability | Docker API call(s) | Used for | `tecnativa/docker-socket-proxy` | `linuxserver/socket-proxy` |
+| --- | --- | --- | --- | --- |
+| Ping | `GET /_ping` | Check that the Docker API is reachable | `PING=1` | `PING=1` |
+| Version (optional) | `GET /version` | Optional Docker version check | `VERSION=1` | `VERSION=1` |
+| Inspect containers | `GET /containers/{name-or-id}/json` | Resolve this server's own container; inspect the paired playit container | `CONTAINERS=1` | `CONTAINERS=1` |
+| Read container logs | `GET /containers/{id}/logs?stdout=1&stderr=1&tail=...` | Show playit agent logs in the panel | `CONTAINERS=1` | `CONTAINERS=1` **and** `ALLOW_LOGS=1` |
+| Create container | `POST /containers/create?name=...` | Create the paired playit agent container | `CONTAINERS=1` **and** `POST=1` | `CONTAINERS=1` **and** `POST=1` |
+| Start / stop container | `POST /containers/{id}/start`, `POST /containers/{id}/stop?t=...` | Start, stop and restart the paired playit container | `CONTAINERS=1` **and** `POST=1` | `CONTAINERS=1` **and** `POST=1` |
+| Remove container | `DELETE /containers/{id}?force=1` | Remove/recreate the paired playit container | `CONTAINERS=1` **and** `POST=1` | `CONTAINERS=1` **and** `POST=1` |
+| Inspect image | `GET /images/{name}/json` | Check whether the playit agent image exists locally | `IMAGES=1` | `IMAGES=1` |
+| Pull image | `POST /images/create?fromImage=...&tag=...` | Pull the playit agent image when missing or requested | `IMAGES=1` **and** `POST=1` | `IMAGES=1` **and** `POST=1` |
+
+Notes:
+
+- `POST=1` is what lets write methods (`POST` and `DELETE`) through in both proxies. `ALLOW_START`, `ALLOW_STOP` and `ALLOW_RESTARTS` in `linuxserver/socket-proxy` are optional early-allow shortcuts; they are not needed when `POST=1` is already enabled for container creation and image pulls. `ALLOW_LOGS=1` **is** required for that proxy because it blocks `/logs` separately.
+- **Deny everything else.** Keep `EXEC`, `NETWORKS`, `VOLUMES`, `BUILD`, `AUTH`, `SECRETS`, `SYSTEM`, `INFO`, `EVENTS`, `SWARM`, `SERVICES`, `TASKS`, `CONFIGS`, `NODES`, `PLUGINS`, `DISTRIBUTION`, `SESSION`, `COMMIT`, `ALLOW_ARCHIVE`, `ALLOW_CHANGES`, `ALLOW_EXPORT`, `ALLOW_PAUSE` and any archive/export/top/extra actions disabled. The panel does not call `GET /containers/json` or manage volumes/networks directly (Docker creates the playit state volume automatically when the container is created).
+- **Only the proxy container should mount the socket**, read-only: `/var/run/docker.sock:/var/run/docker.sock:ro`. The panel container must not mount it when using a proxy.
+
+> **Scope note:** section-based proxies such as `tecnativa/docker-socket-proxy` and `linuxserver/socket-proxy` filter by API section and HTTP method, not by container name or label. With `CONTAINERS=1` and `POST=1`, anything that can reach the proxy can manage **any** container the Docker daemon exposes. Keep the proxy on a private/internal network (never publish its port), keep the panel behind strong auth/HTTPS, and use a proxy with per-request/path rules (or a Docker authorization plugin) if you need stricter per-container scoping.
+
+The relevant parts of the included Compose stack are:
 
 ```yaml
 services:
@@ -88,45 +110,44 @@ services:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
     networks:
       - default
-      - docker-proxy
+      - mcpanel-docker-proxy
+    depends_on:
+      - docker-socket-proxy
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy
+    image: tecnativa/docker-socket-proxy:latest
     environment:
       CONTAINERS: 1
       IMAGES: 1
       POST: 1
       PING: 1
       VERSION: 1
-      # Deny everything else
+      EVENTS: 0
       EXEC: 0
       NETWORKS: 0
       VOLUMES: 0
       BUILD: 0
-      EVENTS: 0
-      SWARM: 0
-      SERVICES: 0
-      TASKS: 0
+      AUTH: 0
       SECRETS: 0
-      CONFIGS: 0
       SYSTEM: 0
       INFO: 0
-      AUTH: 0
-      PLUGINS: 0
-      NODES: 0
-      DISTRIBUTION: 0
-      SESSION: 0
-      COMMIT: 0
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
-      - docker-proxy
+      - mcpanel-docker-proxy
 
 networks:
-  docker-proxy:
+  mcpanel-docker-proxy:
     internal: true
 ```
 
-The panel needs the `default` network for outbound internet, while the proxy should only be on the internal network. Note that generic proxies like `tecnativa/docker-socket-proxy` only filter by API endpoint/method, **not by container name or label** — with `CONTAINERS=1` and `POST=1` they still allow other containers. The bundled proxy is the recommended option when you want pair-scoped container restrictions. To use an external proxy, replace the bundled `docker-socket-proxy` service in `docker-compose.yml` with your proxy and set `PANEL_DOCKER_HOST` in `.env` (the default Compose environment passes it to the panel's `DOCKER_HOST`); make sure both containers share the proxy network. The panel also supports `https://` Docker endpoints with `DOCKER_TLS_CA`, `DOCKER_TLS_CERT` and `DOCKER_TLS_KEY` if your proxy uses TLS.
+To use another off-the-shelf proxy:
+
+1. Replace the `docker-socket-proxy` service image/configuration with it and map its permission settings from the table above. For example, `lscr.io/linuxserver/socket-proxy:latest` needs `CONTAINERS=1`, `IMAGES=1`, `POST=1`, `PING=1`, `VERSION=1` and `ALLOW_LOGS=1`, with the same socket mount and internal network.
+2. Keep both containers on the private proxy network. The panel also stays on the `default` network for outbound internet (Modrinth, playit.gg, Mojang, etc.); the proxy should only be on the internal network.
+3. Set `PANEL_DOCKER_HOST` in `.env` (Compose) or `DOCKER_HOST` (when running the panel directly) to the proxy endpoint, e.g. `tcp://docker-socket-proxy:2375`. If the proxy is outside this Compose stack, remove the included `docker-socket-proxy` service/`depends_on` and attach the panel to a network that can reach your proxy.
+4. If your proxy uses HTTP Basic auth, put URL-encoded credentials in `DOCKER_HOST` (for example `http://user:pass@proxy:2375`); for HTTPS endpoints set `DOCKER_TLS_CA`, `DOCKER_TLS_CERT` and `DOCKER_TLS_KEY` as needed.
+
+If you do not want to run a proxy, you can remove the proxy service and `DOCKER_HOST` setting and instead mount `/var/run/docker.sock:/var/run/docker.sock` into `minecraft-server`; unset `DOCKER_HOST` to use the Unix socket. This is not recommended because the main panel container then has root-equivalent host access.
 
 ## Environment variables
 
@@ -144,24 +165,23 @@ The panel needs the `default` network for outbound internet, while the proxy sho
 | `PANEL_AUTO_RESTART` | `true` | Auto-restart the Minecraft server after crashes (up to 3 rapid crashes, with backoff). |
 | `PANEL_AUTO_ACCEPT_EULA` | `true` | Keep `eula=true` in `eula.txt` automatically. |
 | `PANEL_PLAYIT_DEFAULT_PORT` | `25565` | Default Minecraft port used when creating the first automatic playit tunnel (overridden by `server-port` in `server.properties` when present). |
-| `PANEL_PAIR_ID` | `minecraft-server` | Pair identifier used in compose labels/container/volume names when running multiple servers on one host. Also scopes the bundled proxy. |
-| `PANEL_DOCKER_HOST` | `tcp://docker-socket-proxy:2375` | Compose-level override for the panel's `DOCKER_HOST`. |
-| `DOCKER_PROXY_TOKEN` | — (optional) | Shared secret sent by the panel as `X-Docker-Proxy-Token` and required by the bundled proxy. |
-| `DOCKER_HOST` | — (unix socket) | Generic Docker endpoint used by the panel when not overridden by Compose: `unix:///var/run/docker.sock`, `tcp://host:2375`, `http://host:2375` or `https://host:2376`. |
-| `DOCKER_SOCKET` | `/var/run/docker.sock` | Unix socket path used when `DOCKER_HOST` is unset (and upstream socket for the bundled proxy). |
+| `PANEL_PAIR_ID` | `minecraft-server` | Pair identifier used in compose labels/container/volume names when running multiple servers on one host. |
+| `PANEL_DOCKER_HOST` | `tcp://docker-socket-proxy:2375` | Compose-level override for the panel's `DOCKER_HOST`. Point it at your proxy when using a different proxy service. |
+| `DOCKER_HOST` | — (unix socket) | Docker endpoint when the panel is not using the Compose default: `unix:///var/run/docker.sock`, `tcp://host:2375`, `http://host:2375` or `https://host:2376`. URL credentials are sent as HTTP Basic auth. |
+| `DOCKER_SOCKET` | `/var/run/docker.sock` | Unix socket path used when `DOCKER_HOST` is unset. |
 | `DOCKER_TLS_CA`, `DOCKER_TLS_CERT`, `DOCKER_TLS_KEY` | — | Optional TLS files for an `https://` Docker endpoint (cert and key must be set together). |
 | `PANEL_CONTAINER_NAME` | — | Optional container name/ID override if the panel cannot resolve its own container. |
-| `PLAYIT_IMAGE` | `ghcr.io/playit-cloud/playit-agent:latest` | Paired playit agent container image; also the only image the bundled proxy allows. |
+| `PLAYIT_IMAGE` | `ghcr.io/playit-cloud/playit-agent:latest` | Paired playit agent container image (the image your Docker proxy must allow under `/images`). |
 | `PLAYIT_API_BASE` | `https://api.playit.gg` | Playit API endpoint (non-HTTPS only allowed for localhost/testing). |
 
 ## How it works
 
 - `node /panel/server.js` is the main container command. It serves the web UI, REST API and SSE stream, and spawns `/start.sh` as the Minecraft process.
-- `node /panel/docker-proxy.js` is the `docker-socket-proxy` companion service. It validates a small allowlist of Docker API requests and forwards only those to `/var/run/docker.sock`.
+- The panel talks to the Docker Engine API through `DOCKER_HOST` (an off-the-shelf socket proxy in the default Compose stack) or the mounted Unix socket when no proxy is used.
 - `start.sh` computes heap sizes from the cgroup memory limit, then reads `Server/.panel/launch.args` (one JVM/server argument per line) if present. Without that file it runs `-jar server-launch.jar nogui` like before. The panel writes `launch.args` whenever you install a version/loader:
   - Vanilla / Paper / Fabric: `-jar server.jar nogui` or `-jar server-launch.jar nogui`
   - Forge / NeoForge: `@user_jvm_args.txt` (if present) + `@libraries/.../unix_args.txt` + `nogui`
-- The panel talks to the Docker Engine API through the socket proxy to create/start/stop one paired playit container per Minecraft container. The playit container uses `NetworkMode: container:<minecraft-container>` so `127.0.0.1:<port>` inside the agent is the Minecraft server itself. Its state is stored in a named volume and its ownership/state is tracked in `.panel/playit.json` (mode `0600`).
+- The panel uses the Docker Engine API to create/start/stop one paired playit container per Minecraft container. The playit container uses `NetworkMode: container:<minecraft-container>` so `127.0.0.1:<port>` inside the agent is the Minecraft server itself. Its state is stored in a named volume and its ownership/state is tracked in `.panel/playit.json` (mode `0600`).
 - Panel metadata lives in `Server/.panel/`:
   - `launch.json`, `launch.args` — current installation and launch arguments
   - `mods.json` — mod manifest used for identification, updates and removal
@@ -181,6 +201,6 @@ The panel needs the `default` network for outbound internet, while the proxy sho
 - Archives (backups and imports) are extracted with strict path-traversal checks; absolute paths, `..`, symlinks and unsupported entry types are rejected, with entry-count/size limits. Server import never imports `.panel` data, never deletes existing files, and creates a full safety backup first.
 - Offline player NBT edits are rejected while the server is running, validate every field server-side, preserve unknown NBT tags, and back up the original `.dat` file first.
 - File operations use strict filename validation and path-traversal checks; server commands are sent over stdin without a shell. Installs/backups/imports run as serialized background jobs.
-- **Docker socket warning:** the raw Docker socket is still root-equivalent on the host, so it is only mounted into the small `docker-socket-proxy` companion container, never into the main panel container. The proxy restricts API calls to this pair's server/playit container and the configured playit image, and should stay reachable only on the internal `mcpanel-docker-proxy` network. Keep `PANEL_PASSWORD` and `DOCKER_PROXY_TOKEN` strong, put the panel behind HTTPS/a trusted network or VPN, and do not expose it publicly without protection. If you do not want the panel to manage the playit container at all, remove the `docker-socket-proxy` service and `depends_on`/Docker environment from `docker-compose.yml`; playit management will gracefully report that container management is unavailable while the rest of the panel keeps working.
+- **Docker socket warning:** the raw Docker socket is root-equivalent on the host. The default Compose stack mounts it only into the off-the-shelf `docker-socket-proxy` service, never into the main panel container, and keeps that proxy on an internal-only network with only the API sections in the permission table enabled. Section-based proxies still allow managing any container once `CONTAINERS=1` and `POST=1` are enabled, so keep the proxy unreachable from untrusted networks, keep `PANEL_PASSWORD` strong, and put the panel behind HTTPS/a trusted network or VPN. If you do not want the panel to manage the playit container at all, remove the `docker-socket-proxy` service and the Docker environment/network entries from `docker-compose.yml`; playit management will gracefully report that container management is unavailable while the rest of the panel keeps working.
 - Keep `.env` private (it is gitignored).
 - **Back up your world** before changing Minecraft versions or loaders — world/mod compatibility can break across major versions.

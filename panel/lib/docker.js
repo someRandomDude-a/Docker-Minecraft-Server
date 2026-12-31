@@ -6,10 +6,11 @@
  * The panel uses this to manage the paired playit agent container that shares
  * this server container's network namespace. It can talk to Docker over:
  *   - a Unix socket (default, or DOCKER_SOCKET / DOCKER_HOST=unix:///path)
- *   - a TCP/HTTP(S) socket proxy (DOCKER_HOST=tcp://host:port or https://...)
+ *   - any Docker Engine API socket proxy over TCP/HTTP(S)
+ *     (DOCKER_HOST=tcp://host:2375, http://..., https://...)
  *
- * A socket proxy keeps the raw Docker socket out of the main panel container.
- * When DOCKER_PROXY_TOKEN is set, its value is sent as X-Docker-Proxy-Token.
+ * Credentials in DOCKER_HOST are sent as HTTP Basic auth. HTTPS can use the
+ * optional DOCKER_TLS_CA / DOCKER_TLS_CERT / DOCKER_TLS_KEY files.
  */
 
 const fs = require('fs');
@@ -44,8 +45,18 @@ function parseDockerEndpoint() {
   if ((protocol !== 'http:' && protocol !== 'https:') || !parsed.hostname) {
     return { type: 'invalid', label: configured, error: 'DOCKER_HOST must use unix://, tcp://, http:// or https://' };
   }
-  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash || parsed.username || parsed.password) {
-    return { type: 'invalid', label: configured, error: 'DOCKER_HOST must not include credentials, a path, query or fragment' };
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return { type: 'invalid', label: configured, error: 'DOCKER_HOST must not include a path, query or fragment' };
+  }
+  let basicAuth = null;
+  if (parsed.username || parsed.password) {
+    try {
+      const user = decodeURIComponent(parsed.username || '');
+      const pass = decodeURIComponent(parsed.password || '');
+      basicAuth = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
+    } catch {
+      return { type: 'invalid', label: configured, error: 'DOCKER_HOST has invalid credential encoding' };
+    }
   }
   const defaultPort = rawProtocol === 'tcp:' ? 2375 : protocol === 'https:' ? 443 : 80;
   const port = parsed.port ? Number(parsed.port) : defaultPort;
@@ -70,13 +81,12 @@ function parseDockerEndpoint() {
     }
   }
   const label = `${protocol}//${parsed.hostname}:${port}`;
-  return { type: 'http', protocol, hostname: parsed.hostname, port, tls, label };
+  return { type: 'http', protocol, hostname: parsed.hostname, port, tls, basicAuth, label };
 }
 
 const ENDPOINT = parseDockerEndpoint();
 const DOCKER_ENDPOINT = ENDPOINT.label;
 const DOCKER_SOCKET = DOCKER_ENDPOINT; // backwards-compatible export for messages
-const DOCKER_PROXY_TOKEN = process.env.DOCKER_PROXY_TOKEN || '';
 
 function dockerRequest(method, apiPath, { body, timeoutMs = 20000, headers = {} } = {}) {
   return new Promise((resolve, reject) => {
@@ -92,7 +102,9 @@ function dockerRequest(method, apiPath, { body, timeoutMs = 20000, headers = {} 
           : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
     const reqHeaders = { ...headers };
     if (ENDPOINT.type === 'socket') reqHeaders.Host = 'docker';
-    if (DOCKER_PROXY_TOKEN) reqHeaders['X-Docker-Proxy-Token'] = DOCKER_PROXY_TOKEN;
+    if (ENDPOINT.type === 'http' && ENDPOINT.basicAuth && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'authorization')) {
+      reqHeaders.Authorization = `Basic ${ENDPOINT.basicAuth}`;
+    }
     if (payload) {
       reqHeaders['Content-Type'] = reqHeaders['Content-Type'] || 'application/json';
       reqHeaders['Content-Length'] = payload.length;

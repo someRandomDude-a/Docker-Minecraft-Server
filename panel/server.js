@@ -28,7 +28,7 @@ const BIND = process.env.PANEL_BIND || '0.0.0.0';
 const START_SCRIPT = process.env.PANEL_START_SCRIPT || '/start.sh';
 const AUTO_START = process.env.PANEL_AUTO_START !== 'false';
 const AUTO_RESTART = process.env.PANEL_AUTO_RESTART !== 'false';
-const PANEL_VERSION = '1.1.0';
+const PANEL_VERSION = '1.1.1';
 const MAX_BODY_BYTES = 256 * 1024;
 
 const auth = new Auth({

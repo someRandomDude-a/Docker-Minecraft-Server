@@ -334,7 +334,7 @@ class PlayitManager {
       return {
         dockerAvailable: false,
         canManage: false,
-        reason: `Docker socket or proxy is not available (${docker.DOCKER_ENDPOINT}). Check the bundled docker-socket-proxy service or your DOCKER_HOST configuration.`,
+        reason: `Docker API is not available (${docker.DOCKER_ENDPOINT}). Check that your Docker socket proxy (or mounted Docker socket) is reachable and that DOCKER_HOST is configured correctly.`,
       };
     }
     const self = await docker.getSelfContainer();

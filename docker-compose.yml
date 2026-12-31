@@ -6,10 +6,11 @@ services:
     env_file:
       - .env
     environment:
-      # Talk to the bundled least-privilege socket proxy instead of mounting
-      # the raw Docker socket in the main panel container.
+      # Use an off-the-shelf Docker socket proxy instead of mounting the raw
+      # Docker socket in the main panel container. See README for the exact
+      # permissions the panel needs (or override PANEL_DOCKER_HOST to use a
+      # different proxy).
       DOCKER_HOST: ${PANEL_DOCKER_HOST:-tcp://docker-socket-proxy:2375}
-      DOCKER_PROXY_TOKEN: ${DOCKER_PROXY_TOKEN:-}
     ports:
       - "8080:8080"
       - "25565:25565/tcp"
@@ -38,25 +39,32 @@ services:
           memory: 8G
 
   docker-socket-proxy:
-    # Same published image, different entrypoint. Only this service mounts the
-    # real Docker socket. It exposes a tiny, pair-scoped subset of the Docker
-    # API on an internal-only network.
-    image: ghcr.io/somerandomdude-a/docker-minecraft-server:latest
-    build: .
-    command: ["node", "/panel/docker-proxy.js"]
-    container_name: ${PANEL_PAIR_ID:-minecraft-server}-docker-proxy
+    # Off-the-shelf socket proxy. Only the API sections required by Obsidian
+    # Panel's playit pairing are enabled; every other section stays disabled.
+    # Any Docker API proxy that exposes the permissions listed in README works.
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: ${PANEL_PAIR_ID:-minecraft-server}-docker-socket-proxy
     environment:
-      PANEL_PAIR_ID: ${PANEL_PAIR_ID:-minecraft-server}
-      PLAYIT_IMAGE: ${PLAYIT_IMAGE:-ghcr.io/playit-cloud/playit-agent:latest}
-      DOCKER_PROXY_TOKEN: ${DOCKER_PROXY_TOKEN:-}
+      # Required by the panel (see README permission table).
+      CONTAINERS: 1
+      IMAGES: 1
+      POST: 1
+      PING: 1
+      VERSION: 1
+      # Explicitly deny everything else (most are off by default).
+      EVENTS: 0
+      EXEC: 0
+      NETWORKS: 0
+      VOLUMES: 0
+      BUILD: 0
+      AUTH: 0
+      SECRETS: 0
+      SYSTEM: 0
+      INFO: 0
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - mcpanel-docker-proxy
-    read_only: true
-    tmpfs:
-      - /tmp
-    init: true
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
