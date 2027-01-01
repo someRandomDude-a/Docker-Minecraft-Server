@@ -45,14 +45,16 @@
     edit: stroke('<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
     key: stroke('<circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 8.8-8.8M15 8l2.5 2.5M18 5l2.5 2.5"/>'),
     copy: stroke('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>'),
+    folder: stroke('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>'),
+    upload: stroke('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>'),
   };
 
   const LOADER_INFO = {
-    fabric: { label: 'Fabric', desc: 'Lightweight, fast-updating mod loader. Downloads the official Fabric server launcher from meta.fabricmc.net.', hasVersion: true, versionLabel: 'Fabric loader version' },
-    forge: { label: 'Forge', desc: 'The classic modding platform. Runs the official Forge installer — this can take several minutes.', hasVersion: true, versionLabel: 'Forge version' },
-    neoforge: { label: 'NeoForge', desc: 'Modern fork of Forge for recent Minecraft versions. Runs the official NeoForge installer — this can take several minutes.', hasVersion: true, versionLabel: 'NeoForge version' },
-    paper: { label: 'Paper', desc: 'High-performance server software for plugins. It does not load mods, but is great for Vanilla+ servers.', hasVersion: true, versionLabel: 'Paper build' },
-    vanilla: { label: 'Vanilla', desc: 'The official Mojang server with no mods or plugins. Maximum compatibility with worlds.', hasVersion: false },
+    fabric: { label: 'Fabric', accent: '#34d399', desc: 'Lightweight, fast-updating mod loader. Downloads the official Fabric server launcher from meta.fabricmc.net.', hasVersion: true, versionLabel: 'Fabric loader version' },
+    forge: { label: 'Forge', accent: '#f59e0b', desc: 'The classic modding platform. Runs the official Forge installer — this can take several minutes.', hasVersion: true, versionLabel: 'Forge version' },
+    neoforge: { label: 'NeoForge', accent: '#fb923c', desc: 'Modern fork of Forge for recent Minecraft versions. Runs the official NeoForge installer — this can take several minutes.', hasVersion: true, versionLabel: 'NeoForge version' },
+    paper: { label: 'Paper', accent: '#38bdf8', desc: 'High-performance server software for plugins. It does not load mods, but is great for Vanilla+ servers.', hasVersion: true, versionLabel: 'Paper build' },
+    vanilla: { label: 'Vanilla', accent: '#a3e635', desc: 'The official Mojang server with no mods or plugins. Maximum compatibility with worlds.', hasVersion: false },
   };
 
   const VIEW_META = {
@@ -61,11 +63,11 @@
     console: ['Console', 'Live output and commands'],
     players: ['Players', 'Players, skin avatars, inventory, advancements and stats'],
     mods: ['Mods', 'Server-compatible mods, one-click updates and modpacks'],
-    files: ['Files', 'Syntax-highlighted server & mod config editor (whitelisted)'],
+    files: ['Files', 'Server & mod configuration editor'],
     version: ['Versions', 'Switch loaders and manage software snapshots'],
-    backups: ['Backups', 'World backups, full snapshots and imports'],
+    backups: ['Storage & Backups', 'Backups, disk usage, quotas, retention and scheduled rules'],
     network: ['Network', 'Direct port forwarding and optional tunnel addon'],
-    settings: ['Settings', 'Server properties, storage rules and addons'],
+    settings: ['Settings', 'Server properties, scheduled tasks and addons'],
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -88,6 +90,7 @@
       else if (k === 'text') node.textContent = v;
       else if (k === 'html') node.innerHTML = v; // static icon constants only
       else if (k === 'onClick') node.addEventListener('click', v);
+      else if (k === 'onMouseDown') node.addEventListener('mousedown', v);
       else if (k === 'onInput') node.addEventListener('input', v);
       else if (k === 'onChange') node.addEventListener('change', v);
       else if (k === 'onSubmit') node.addEventListener('submit', v);
@@ -105,8 +108,10 @@
 
   function btn(label, cls, opts = {}) {
     const b = el('button', { class: cls, type: 'button' }, label);
+    if (opts.id) b.id = opts.id;
     if (opts.icon) b.prepend(el('span', { class: 'btn-icon', html: iconHtml(opts.icon) }));
     if (opts.onClick) b.addEventListener('click', opts.onClick);
+    if (opts.onMouseDown) b.addEventListener('mousedown', opts.onMouseDown);
     if (opts.title) b.title = opts.title;
     if (opts.disabled) b.disabled = true;
     return b;
@@ -147,7 +152,7 @@
     modsCheckingUpdates: false,
     modUpdatesQueue: [],
     modUpdatesBatch: 0,
-    search: { q: '', loader: 'fabric', mc: '', sort: 'relevance', offset: 0, limit: 20, total: 0, hits: [], loading: false },
+    search: { q: '', loader: 'fabric', mc: '', sort: 'relevance', categories: [], serverSide: 'compatible', environment: '', minDownloads: 0, license: '', openSource: false, offset: 0, limit: 20, total: 0, hits: [], loading: false },
     version: { loader: 'fabric', mcList: null, latest: null, options: [], optionsSeq: 0, initialized: false },
     config: null,
     cfgFilter: '',
@@ -157,6 +162,7 @@
     playersData: null,
     lastPlayersLoadAt: 0,
     settingsSummary: null,
+    serverIconVersion: Date.now(),
     playit: null,
     addons: [],
     localAddons: [],
@@ -177,7 +183,10 @@
     serversLoading: false,
     backups: null,
     backupsLoading: false,
+    storage: null,
     storageDraft: null,
+    schedules: [],
+    consoleLevel: 'all',
     sessionExpiredAt: 0,
     loginBusy: false,
   };
@@ -218,6 +227,11 @@
     const d = new Date(ts);
     if (Number.isNaN(d.getTime())) return '—';
     return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+  function fmtDateTime(ts) {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '—';
+    return `${fmtDate(ts)} · ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   }
   const clampPct = (n) => Math.max(0, Math.min(100, Number.isFinite(n) ? n : 0));
 
@@ -266,11 +280,14 @@
   // ---------------------------------------------------------------------------
   // Modals
   // ---------------------------------------------------------------------------
+  let modalIdSeq = 0;
   function openModal({ title, subtitle, body, wide, actions = [], onClose }) {
+    const prevFocus = document.activeElement;
+    const titleId = `modal-title-${++modalIdSeq}`;
     const backdrop = el('div', { class: 'modal-backdrop' });
-    const modal = el('div', { class: `modal${wide ? ' wide' : ''}` });
+    const modal = el('div', { class: `modal${wide ? ' wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId, tabindex: '-1' });
     const head = el('div', { class: 'modal-head' });
-    const headText = el('div', {}, el('h3', {}, title));
+    const headText = el('div', {}, el('h3', { id: titleId }, title));
     if (subtitle) headText.append(el('p', {}, subtitle));
     const closeBtn = el('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close' });
     closeBtn.innerHTML = iconHtml('close');
@@ -283,13 +300,40 @@
     }
     const foot = el('div', { class: 'modal-foot' });
 
+    const getFocusable = () => Array.from(modal.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )).filter((n) => (n.offsetParent !== null || n === document.activeElement) && !n.matches(':disabled'));
+
     const close = () => {
       if (!backdrop.isConnected) return;
       backdrop.remove();
       document.removeEventListener('keydown', onKey);
+      if (typeof hideMcTooltip === 'function') { try { hideMcTooltip(); } catch { /* ignore */ } }
+      if (prevFocus && typeof prevFocus.focus === 'function') { try { prevFocus.focus(); } catch { /* ignore */ } }
       if (onClose) { try { onClose(); } catch { /* ignore */ } }
     };
-    const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+    const onKey = (e) => {
+      // Only handle keyboard events for the topmost open modal backdrop
+      const allModals = document.querySelectorAll('.modal-backdrop');
+      if (allModals.length && allModals[allModals.length - 1] !== backdrop) return;
+      if (e.key === 'Escape') { e.preventDefault(); close(); return; }
+      if (e.key === 'Tab') {
+        const items = getFocusable();
+        if (!items.length) { e.preventDefault(); modal.focus(); return; }
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (!modal.contains(document.activeElement)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
     document.addEventListener('keydown', onKey);
     closeBtn.addEventListener('click', close);
     backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) close(); });
@@ -320,6 +364,17 @@
     if (actions.length) modal.append(foot);
     backdrop.append(modal);
     document.body.append(backdrop);
+    requestAnimationFrame(() => {
+      if (!backdrop.isConnected) return;
+      const allModals = document.querySelectorAll('.modal-backdrop');
+      if (allModals.length && allModals[allModals.length - 1] !== backdrop) return;
+      const items = getFocusable();
+      const bodyInput = Array.from(bodyEl.querySelectorAll('input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled])'))
+        .find((n) => n.offsetParent !== null && !n.matches(':disabled'));
+      if (bodyInput) { try { bodyInput.focus(); } catch { /* ignore */ } }
+      else if (items.length) { try { items[0].focus(); } catch { /* ignore */ } }
+      else { try { modal.focus(); } catch { /* ignore */ } }
+    });
     return api;
   }
 
@@ -429,6 +484,7 @@
   // Auth / session lifecycle
   // ---------------------------------------------------------------------------
   function stopClient() {
+    if (state.sseRetryTimer) { clearTimeout(state.sseRetryTimer); state.sseRetryTimer = null; }
     if (state.sse) { try { state.sse.close(); } catch { /* ignore */ } state.sse = null; }
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     if (state.clockTimer) { clearInterval(state.clockTimer); state.clockTimer = null; }
@@ -439,7 +495,15 @@
     state.connected = false;
   }
 
+  function closeAllModals() {
+    for (const bd of document.querySelectorAll('.modal-backdrop')) {
+      bd.remove();
+    }
+    if (typeof hideMcTooltip === 'function') { try { hideMcTooltip(); } catch { /* ignore */ } }
+  }
+
   function showLogin(message = '') {
+    closeAllModals();
     stopClient();
     $('#app').classList.add('hidden');
     $('#login-view').classList.remove('hidden');
@@ -465,7 +529,7 @@
 
   function loadScriptOnce(src) {
     return new Promise((resolve) => {
-      if (document.querySelector(`script[data-addon-src="${src}"]`)) return resolve(true);
+      if (document.querySelector(`script[data-addon-src="${CSS.escape(src)}"]`)) return resolve(true);
       const s = document.createElement('script');
       s.src = src;
       s.async = true;
@@ -504,8 +568,10 @@
   function closeMobileSidebar() {
     const sb = $('#sidebar');
     const bd = $('#sidebar-backdrop');
+    const btnEl = $('#mobile-menu-btn');
     if (sb) sb.classList.remove('open');
     if (bd) bd.classList.add('hidden');
+    if (btnEl) btnEl.setAttribute('aria-expanded', 'false');
   }
 
   function updateServerContextChrome() {
@@ -561,6 +627,8 @@
       pill.textContent = isRemote ? `Remote: ${name}` : name;
       pill.className = `badge ${showPill ? '' : 'hidden '}${isRemote ? 'badge-accent' : 'badge-info'}`;
     }
+    const tbActions = $('.topbar-actions');
+    if (tbActions) tbActions.classList.toggle('hidden', state.view === 'servers');
 
     // Update topbar power controls when viewing a locked or offline remote server.
     if (conn === 'auth_required' || conn === 'offline') {
@@ -643,16 +711,92 @@
     state.networkInfo = null;
     state.settingsSummary = null;
     state.storage = null;
+    state.storageDraft = null;
+    state.schedules = [];
+    state.modsInited = false;
+    state.modsLoaded = false;
+    state.modsRestartNeeded = false;
+    state.modUpdatesQueue = [];
+    state.cfgRestartRequired = false;
+    state.lastPlayersLoadAt = 0;
+    state.modsCheckingUpdates = false;
+    state.backupsLoading = false;
+    state.snapshotsLoading = false;
+    sseBackoffMs = 3000;
+    if (state.sseRetryTimer) { clearTimeout(state.sseRetryTimer); state.sseRetryTimer = null; }
+    const storageForm = $('#storage-settings-form'); if (storageForm) storageForm.replaceChildren();
+    state.cmdHistory = [];
+    state.cmdIdx = -1;
+    state.job = null;
+    state.dismissedJobId = null;
+    state.activity = [];
+    state.serverBusy = false;
+    state.consoleFilter = '';
+    state.consoleCleared = false;
+    state.consoleLevel = 'all';
+    state.modUpdatesBatch = 0;
+    if (state.version) {
+      state.version.optionsSeq = (state.version.optionsSeq || 0) + 1;
+      state.version.options = [];
+      state.version.selectedMc = '';
+    }
+    if (state.search) {
+      state.search.seq = (state.search.seq || 0) + 1;
+      state.search.hits = [];
+      state.search.total = 0;
+      state.search.loading = false;
+    }
+    if (typeof assetMetaCache !== 'undefined') assetMetaCache = null;
+    if (typeof dynamicAdvTreeCache !== 'undefined') dynamicAdvTreeCache = null;
+    if (typeof consoleAcData !== 'undefined') consoleAcData = null;
+    const cfgRaw = $('#cfg-raw'); if (cfgRaw) cfgRaw.value = '';
+    for (const sel of ['#console-filter', '#cfg-filter', '#files-filter', '#mod-search-input']) {
+      const n = $(sel);
+      if (n) n.value = '';
+    }
+    // Clear Files editor state so editing on Server A cannot overwrite Server B on switch!
+    if (typeof filesState !== 'undefined') {
+      filesState.dir = '';
+      filesState.entries = [];
+      filesState.activePath = null;
+      filesState.lang = 'text';
+      filesState.editable = false;
+      filesState.original = '';
+      filesState.dirty = false;
+      const ta = $('#files-textarea'); if (ta) { ta.value = ''; ta.readOnly = true; }
+      const hi = $('#files-highlight'); if (hi) hi.innerHTML = '';
+      const gut = $('#files-gutter'); if (gut) gut.textContent = '';
+      const tree = $('#files-tree'); if (tree) tree.replaceChildren();
+      const errBar = $('#files-error-bar'); if (errBar) { errBar.textContent = ''; errBar.classList.add('hidden'); }
+      const nm = $('#files-active-name'); if (nm) nm.textContent = 'Select a config file';
+      for (const hid of ['#files-format-btn', '#files-revert-btn', '#files-save-btn', '#files-dirty-dot', '#files-lang-badge']) {
+        const node = $(hid); if (node) node.classList.add('hidden');
+      }
+      const wrap = $('#files-editor-wrap'); if (wrap) wrap.classList.add('hidden');
+      const emp = $('#files-empty'); if (emp) emp.classList.remove('hidden');
+    }
+    if (typeof updateFloatingSaveBar === 'function') updateFloatingSaveBar();
     if (state.sse) { try { state.sse.close(); } catch { /* ignore */ } state.sse = null; }
   }
 
-  async function selectServer(pairId, targetView = null) {
+  async function selectServer(pairId, targetView = null, force = false) {
     if (!pairId) return;
-    const seq = ++state.switchSeq;
     const changing = pairId !== state.activeServerId;
+    if (changing && !force && ((typeof isConfigDirty === 'function' && isConfigDirty()) || (typeof isFilesDirty === 'function' && isFilesDirty()))) {
+      confirmDialog({
+        title: 'Discard unsaved edits?',
+        message: 'You have unsaved changes on the current server. Switching servers will discard them.',
+        confirmLabel: 'Switch & discard',
+        confirmClass: 'btn-danger-soft',
+        onConfirm: () => selectServer(pairId, targetView, true),
+      });
+      return;
+    }
+    const seq = ++state.switchSeq;
     state.activeServerId = pairId;
     try { localStorage.setItem(activeStorageKey(), pairId); } catch { /* ignore */ }
     if (changing) {
+      closeAllModals();
       resetServerScopedState();
       state.remoteAuthNeeded = false;
     }
@@ -714,7 +858,7 @@
     hydrateIcons(document);
     initModLoaderSelects();
     updateServerContextChrome();
-    setView('servers');
+    if (!applyHashRoute()) setView('servers', { fromHistory: true, force: true });
     loadServers().then(async () => {
       const list = (state.servers && state.servers.servers) || [];
       if (state.activeServerId && !list.some((s) => s.pairId === state.activeServerId)) {
@@ -741,6 +885,9 @@
       if (state.activeConnState === 'local' || state.activeConnState === 'connected') {
         connectEvents();
         refreshStatus();
+        if (state.view && state.view !== 'servers') {
+          setView(state.view, { fromHistory: true, force: true });
+        }
       }
       updateFleetAuthGate();
     }).catch(() => {
@@ -821,18 +968,30 @@
     if (text) text.textContent = ok ? 'Live · connected' : 'Reconnecting…';
   }
 
+  let sseBackoffMs = 3000;
   function connectEvents() {
+    if (state.sseRetryTimer) { clearTimeout(state.sseRetryTimer); state.sseRetryTimer = null; }
     if (state.sse) { try { state.sse.close(); } catch { /* ignore */ } state.sse = null; }
     if (typeof EventSource === 'undefined') return;
-    if (isRemoteSelected() && state.remoteAuthNeeded) return;
+    if (state.activeConnState === 'offline' || (isRemoteSelected() && state.remoteAuthNeeded)) return;
     const es = new EventSource(scopePath('/api/events'), { withCredentials: true });
     state.sse = es;
-    es.onopen = () => setConnected(true);
+    es.onopen = () => { sseBackoffMs = 3000; setConnected(true); };
     es.onerror = () => {
       if (state.sse !== es) return;
       setConnected(false);
-      if (es.readyState === EventSource.CLOSED && state.user && !state.remoteAuthNeeded) {
-        setTimeout(() => { if (state.user && state.sse === es && !state.remoteAuthNeeded) connectEvents(); }, 3000);
+      if (es.readyState === EventSource.CLOSED && state.user && !state.remoteAuthNeeded && state.activeConnState !== 'offline') {
+        const wait = sseBackoffMs;
+        sseBackoffMs = Math.min(30000, sseBackoffMs * 2);
+        state.sseRetryTimer = setTimeout(async () => {
+          state.sseRetryTimer = null;
+          if (!state.user || state.sse !== es || state.remoteAuthNeeded || state.activeConnState === 'offline') return;
+          try {
+            const sRes = await fetch('/api/session', { credentials: 'same-origin' });
+            if (sRes.status === 401) { handleSessionExpired(); return; }
+          } catch { /* offline; retry SSE */ }
+          if (state.user && state.sse === es && !state.remoteAuthNeeded && state.activeConnState !== 'offline') connectEvents();
+        }, wait);
       }
     };
     es.onmessage = (ev) => {
@@ -886,6 +1045,17 @@
           state.status.server.tps = ev.tps;
           renderHero();
         }
+        break;
+      case 'whitelist':
+        if (!state.settingsSummary) state.settingsSummary = {};
+        state.settingsSummary['white-list'] = ev.enabled ? 'true' : 'false';
+        if (state.config && state.config.properties) {
+          state.config.properties['white-list'] = ev.enabled ? 'true' : 'false';
+          if (state.config.draft && state.config.draft['white-list'] !== undefined) {
+            state.config.draft['white-list'] = ev.enabled ? 'true' : 'false';
+          }
+        }
+        renderPlayersView();
         break;
       case 'activity':
         pushActivity(ev.message, ev.level, ev.at);
@@ -944,7 +1114,20 @@
       else if (tok === 'left the game') cls = 'syn-warn';
       else if (/^-?\d/.test(tok)) cls = 'syn-coord';
       else cls = 'syn-player';
-      frag.append(el('span', { class: cls }, tok));
+      if (cls === 'syn-player') {
+        const cleanName = tok.replace(/[<>]/g, '').trim();
+        const link = el('span', { class: 'syn-player is-clickable', title: `Inspect player ${cleanName}` }, tok);
+        link.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const list = (state.playersData && state.playersData.players) || [];
+          const hit = list.find((p) => String(p.name || '').toLowerCase() === cleanName.toLowerCase());
+          if (hit && hit.uuid) openPlayerDetail(hit.uuid);
+          else { setView('players'); loadPlayers(); }
+        });
+        frag.append(link);
+      } else {
+        frag.append(el('span', { class: cls }, tok));
+      }
       last = match.index + tok.length;
     }
     if (last < body.length) frag.append(document.createTextNode(body.slice(last)));
@@ -957,7 +1140,7 @@
       el('span', { class: 'log-time' }, fmtTime(entry.t || Date.now())),
       textSpan
     );
-    if (!mini && state.consoleFilter) applyFilterToLine(lineEl, state.consoleFilter);
+    if (!mini) applyFilterToLine(lineEl, state.consoleFilter);
     return lineEl;
   }
 
@@ -969,58 +1152,124 @@
     } catch { /* ignore */ }
   }
   function getConsoleSuggestions(raw) {
-    const input = String(raw || '').replace(/^\//, '');
-    const endsWithSpace = /\s$/.test(input);
-    const parts = input.trim().split(/\s+/).filter(Boolean);
-    const cmds = (consoleAcData && consoleAcData.commands) || ['help', 'list', 'say', 'tp', 'gamemode', 'give', 'op', 'deop', 'whitelist', 'kick', 'ban', 'pardon', 'time', 'weather', 'gamerule', 'difficulty', 'save-all', 'stop', 'tps', 'execute'];
+    // Strip leading slash and normalize duplicate spaces (never break cursor spacing)
+    const stripped = String(raw || '').replace(/^\/+/, '');
+    const endsWithSpace = /\s$/.test(stripped) && stripped.trim().length > 0;
+    const normalized = stripped.trim().replace(/\s+/g, ' ');
+    const parts = normalized ? normalized.split(' ') : [];
+    const cmds = (consoleAcData && consoleAcData.commands) || ['help', 'list', 'say', 'tp', 'gamemode', 'give', 'op', 'deop', 'whitelist', 'kick', 'ban', 'pardon', 'time', 'weather', 'gamerule', 'difficulty', 'save-all', 'stop', 'tps', 'tick', 'execute'];
     const playersList = [...new Set([...(state.players || []), ...((consoleAcData && consoleAcData.players) || [])])];
     const gamerules = (consoleAcData && consoleAcData.gamerules) || ['keepInventory', 'doDaylightCycle', 'doWeatherCycle', 'mobGriefing', 'pvp'];
     const dims = (consoleAcData && consoleAcData.dimensions) || ['minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end'];
 
     if (!parts.length || (parts.length === 1 && !endsWithSpace)) {
       const q = (parts[0] || '').toLowerCase();
-      return cmds.filter((c) => c.startsWith(q)).slice(0, 10).map((c) => ({ label: c, insert: c + ' ', kind: 'cmd' }));
+      return cmds
+        .filter((c) => c.toLowerCase().startsWith(q))
+        .slice(0, 12)
+        .map((c) => ({ label: c, insert: c, kind: 'cmd', trailingSpace: true }));
     }
     const cmd = parts[0].toLowerCase();
     const cur = endsWithSpace ? '' : parts[parts.length - 1].toLowerCase();
     const argPos = endsWithSpace ? parts.length : parts.length - 1;
     let pool = [];
     let kind = 'arg';
-    if (cmd === 'gamemode' && argPos === 1) { pool = ['survival', 'creative', 'adventure', 'spectator']; kind = 'mode'; }
+    let trailingSpace = false;
+    const prevTok = (parts[argPos - 1] || '').toLowerCase();
+    const playerArg1 = new Set(['tp', 'teleport', 'op', 'deop', 'kick', 'ban', 'pardon', 'give', 'effect', 'clear', 'xp', 'experience', 'kill', 'msg', 'tell', 'w', 'whisper']);
+    if (cmd === 'gamemode' && argPos === 1) { pool = ['survival', 'creative', 'adventure', 'spectator']; kind = 'mode'; trailingSpace = true; }
+    else if (cmd === 'gamemode' && argPos === 2) { pool = playersList; kind = 'player'; }
+    else if (cmd === 'tick' && argPos === 1) { pool = ['query', 'rate', 'freeze', 'unfreeze', 'step', 'sprint']; kind = 'arg'; }
     else if (cmd === 'weather' && argPos === 1) { pool = ['clear', 'rain', 'thunder']; kind = 'arg'; }
-    else if (cmd === 'time' && argPos === 1) { pool = ['set', 'add', 'query']; kind = 'arg'; }
-    else if (cmd === 'time' && argPos === 2) { pool = ['day', 'noon', 'night', 'midnight']; kind = 'arg'; }
+    else if (cmd === 'time' && argPos === 1) { pool = ['set', 'add', 'query']; kind = 'arg'; trailingSpace = true; }
+    else if (cmd === 'time' && argPos === 2 && prevTok === 'set') { pool = ['day', 'noon', 'night', 'midnight']; kind = 'arg'; }
     else if (cmd === 'difficulty' && argPos === 1) { pool = ['peaceful', 'easy', 'normal', 'hard']; kind = 'arg'; }
-    else if (cmd === 'whitelist' && argPos === 1) { pool = ['on', 'off', 'add', 'remove', 'list', 'reload']; kind = 'arg'; }
-    else if (cmd === 'gamerule' && argPos === 1) { pool = gamerules; kind = 'rule'; }
+    else if (cmd === 'whitelist' && argPos === 1) { pool = ['on', 'off', 'add', 'remove', 'list', 'reload']; kind = 'arg'; trailingSpace = true; }
+    else if (cmd === 'whitelist' && argPos === 2 && (prevTok === 'add' || prevTok === 'remove')) { pool = playersList; kind = 'player'; }
+    else if (cmd === 'gamerule' && argPos === 1) { pool = gamerules; kind = 'rule'; trailingSpace = true; }
     else if (cmd === 'gamerule' && argPos === 2) { pool = ['true', 'false']; kind = 'bool'; }
-    else if (cmd === 'execute' && argPos === 1) { pool = ['in', 'as', 'at', 'run']; kind = 'arg'; }
-    else if (cmd === 'execute' && parts[argPos - 1] === 'in') { pool = dims; kind = 'dim'; }
-    else { pool = playersList; kind = 'player'; }
+    else if (cmd === 'execute' && argPos === 1) { pool = ['in', 'as', 'at', 'run']; kind = 'arg'; trailingSpace = true; }
+    else if (cmd === 'execute' && prevTok === 'in') { pool = dims; kind = 'dim'; trailingSpace = true; }
+    else if (cmd === 'execute' && (prevTok === 'as' || prevTok === 'at')) { pool = playersList; kind = 'player'; trailingSpace = true; }
+    else if (argPos === 1 && playerArg1.has(cmd)) { pool = playersList; kind = 'player'; trailingSpace = cmd !== 'op' && cmd !== 'deop' && cmd !== 'pardon'; }
+    else if ((cmd === 'tp' || cmd === 'teleport') && argPos === 2) { pool = playersList; kind = 'player'; }
+    else { return []; }
 
-    const prefix = endsWithSpace ? input : input.slice(0, input.length - cur.length);
-    return pool.filter((p) => p.toLowerCase().startsWith(cur)).slice(0, 10).map((p) => ({
-      label: p,
-      insert: prefix + p + ' ',
-      kind,
-    }));
+    const baseParts = endsWithSpace ? parts : parts.slice(0, -1);
+    const basePrefix = baseParts.length ? baseParts.join(' ') + ' ' : '';
+    return pool
+      .filter((p) => p.toLowerCase().startsWith(cur))
+      .slice(0, 12)
+      .map((p) => ({
+        label: p,
+        insert: basePrefix + p,
+        kind,
+        trailingSpace,
+      }));
   }
-  function renderConsoleAutocomplete() {
+
+  function commonPrefix(strings) {
+    if (!strings.length) return '';
+    let prefix = strings[0];
+    for (let i = 1; i < strings.length; i++) {
+      let j = 0;
+      while (j < prefix.length && j < strings[i].length && prefix[j].toLowerCase() === strings[i][j].toLowerCase()) j++;
+      prefix = prefix.slice(0, j);
+      if (!prefix) break;
+    }
+    return prefix;
+  }
+
+  let consoleAcListOpen = false;
+  function updateConsoleGhost(raw, items) {
+    const ghost = $('#console-ghost');
+    if (!ghost) return;
+    const val = String(raw || '');
+    if (!val || !items || !items.length) {
+      ghost.textContent = '';
+      return;
+    }
+    const cleanVal = val.replace(/^\/+/, '');
+    const pick = items[Math.max(0, Math.min(consoleAcIdx, items.length - 1))];
+    if (!pick) { ghost.textContent = ''; return; }
+    const normPick = pick.insert;
+    if (normPick.toLowerCase().startsWith(cleanVal.trimStart().toLowerCase()) && normPick.length > cleanVal.length) {
+      const lead = val.startsWith('/') ? '/' : '';
+      ghost.textContent = lead + normPick;
+    } else if (/\s$/.test(val) && pick.label) {
+      ghost.textContent = val + pick.label;
+    } else {
+      ghost.textContent = '';
+    }
+  }
+
+  function renderConsoleAutocomplete(forceOpenList = false) {
     const inp = $('#console-input');
     const box = $('#console-autocomplete');
     if (!inp || !box) return;
     if (document.activeElement !== inp || !inp.value.trim()) {
+      consoleAcListOpen = false;
+      updateConsoleGhost('', []);
       box.classList.add('hidden');
       box.replaceChildren();
       return;
     }
     const items = getConsoleSuggestions(inp.value);
     if (!items.length) {
+      consoleAcListOpen = false;
+      updateConsoleGhost('', []);
       box.classList.add('hidden');
       box.replaceChildren();
       return;
     }
     consoleAcIdx = Math.max(0, Math.min(consoleAcIdx, items.length - 1));
+    updateConsoleGhost(inp.value, items);
+    if (forceOpenList) consoleAcListOpen = true;
+    // Don't block console output while just typing — show dropdown only when Tab requests list!
+    if (!consoleAcListOpen) {
+      box.classList.add('hidden');
+      return;
+    }
     box.replaceChildren();
     items.forEach((it, idx) => {
       const row = el('div', { class: `ac-item${idx === consoleAcIdx ? ' active' : ''}`, role: 'option' },
@@ -1029,8 +1278,10 @@
       );
       row.addEventListener('mousedown', (e) => {
         e.preventDefault();
-        inp.value = it.insert;
+        inp.value = it.insert + (it.trailingSpace ? ' ' : '');
+        consoleAcListOpen = false;
         box.classList.add('hidden');
+        updateConsoleGhost('', []);
         inp.focus();
       });
       box.append(row);
@@ -1039,10 +1290,28 @@
   }
 
   function applyFilterToLine(lineEl, filter) {
+    const level = state.consoleLevel || 'all';
+    const levelOk = level === 'all' || lineEl.classList.contains(level);
     const text = (lineEl.querySelector('.log-text')?.textContent || '').toLowerCase();
-    const match = text.includes(filter);
-    lineEl.classList.toggle('match', match);
-    lineEl.classList.toggle('dimmed', !match);
+    const textOk = !filter || text.includes(filter);
+    lineEl.classList.toggle('hidden', !levelOk || (Boolean(filter) && !textOk));
+    lineEl.classList.toggle('match', Boolean(filter && textOk && levelOk));
+    lineEl.classList.remove('dimmed');
+  }
+
+  function scrollLogsToBottom(target = 'both') {
+    const run = () => {
+      if (target === 'both' || target === 'mini') {
+        const mini = $('#ov-console-mini');
+        if (mini) mini.scrollTop = mini.scrollHeight;
+      }
+      if (target === 'both' || target === 'full') {
+        const out = $('#console-output');
+        if (out) out.scrollTop = out.scrollHeight;
+      }
+    };
+    run();
+    requestAnimationFrame(run);
   }
 
   function renderAllLogs() {
@@ -1052,14 +1321,15 @@
       const recent = state.logs.slice(-80);
       if (!recent.length) mini.append(el('div', { class: 'mini-empty' }, 'Console output will appear here when the server starts.'));
       for (const entry of recent) mini.append(buildLogLine(entry, true));
-      mini.scrollTop = mini.scrollHeight;
     }
     const out = $('#console-output');
     if (out) {
       out.replaceChildren();
-      for (const entry of state.logs.slice(-2000)) out.append(buildLogLine(entry, false));
-      out.scrollTop = out.scrollHeight;
+      const lines = state.logs.slice(-2000);
+      if (!lines.length) out.append(el('div', { class: 'mini-empty' }, 'No console output yet. Start the server or clear any active filter.'));
+      for (const entry of lines) out.append(buildLogLine(entry, false));
     }
+    scrollLogsToBottom('both');
   }
 
   function appendLog(entry) {
@@ -1075,6 +1345,8 @@
     }
     const out = $('#console-output');
     if (out) {
+      const empty = out.querySelector('.mini-empty');
+      if (empty) empty.remove();
       const stick = out.scrollHeight - out.scrollTop - out.clientHeight < 90;
       out.append(buildLogLine(entry, false));
       while (out.children.length > 2000) out.firstElementChild.remove();
@@ -1088,8 +1360,8 @@
     const out = $('#console-output');
     if (!out) return;
     for (const lineEl of Array.from(out.children)) {
-      if (state.consoleFilter) applyFilterToLine(lineEl, state.consoleFilter);
-      else lineEl.classList.remove('match', 'dimmed');
+      if (lineEl.classList.contains('mini-empty')) continue;
+      applyFilterToLine(lineEl, state.consoleFilter);
     }
   }
 
@@ -1144,6 +1416,7 @@
         maxPlayers: Number(s.properties && s.properties['max-players']) || 20,
         serverPort: Number(s.properties && s.properties['server-port']) || 25565,
         'white-list': s.properties && s.properties['white-list'],
+        motd: s.properties && s.properties.motd != null ? String(s.properties.motd) : '',
       };
       state.maxPlayers = state.settingsSummary.maxPlayers;
       renderHeaderStatus();
@@ -1231,9 +1504,27 @@
       badge.className = `badge ${install && install.inferred ? 'badge-warn' : 'badge-success'}`;
     }
     const address = $('#ov-address');
+    const netInfo = state.networkInfo || {};
+    const port = netInfo.hostPort || (state.settingsSummary && state.settingsSummary.serverPort) || 25565;
     if (address) {
-      const port = (state.settingsSummary && state.settingsSummary.serverPort) || 25565;
       address.textContent = `${location.hostname || 'localhost'}:${port}`;
+    }
+    const netBind = $('#ov-net-bind');
+    if (netBind) {
+      const bindIp = netInfo.serverIp || (state.settingsSummary && state.settingsSummary.serverIp) || '0.0.0.0';
+      const srvPort = netInfo.serverPort || (state.settingsSummary && state.settingsSummary.serverPort) || 25565;
+      netBind.textContent = `${bindIp}:${srvPort}${Number(port) !== Number(srvPort) ? ` → host :${port}` : ''}`;
+    }
+    const netInternal = $('#ov-net-internal');
+    if (netInternal) {
+      const currentSrv = state.servers && Array.isArray(state.servers.servers)
+        ? state.servers.servers.find((x) => x.pairId === state.activeServerId)
+        : null;
+      netInternal.textContent = netInfo.internalIp || (currentSrv && currentSrv.internalIp) || '—';
+    }
+    const playitBadge = $('#ov-net-playit-badge');
+    if (playitBadge) {
+      playitBadge.classList.toggle('hidden', !(netInfo.playitInstalled || hasAddon('playit')));
     }
     const version = $('#ov-version');
     if (version) version.textContent = installDetail(install);
@@ -1259,15 +1550,62 @@
       }
       sub.textContent = text;
     }
+    const rec = activeServerRecord();
+    const mcName = $('#ov-mc-name');
+    if (mcName) {
+      mcName.textContent = (rec && (rec.displayName || rec.defaultName)) || state.activeServerId || 'Minecraft Server';
+    }
+    const mcPlayers = $('#ov-mc-players');
+    if (mcPlayers) {
+      mcPlayers.textContent = `${(state.players || []).length}/${state.maxPlayers || 20}`;
+    }
+    const mcPingWrap = $('#ov-mc-ping');
+    if (mcPingWrap) {
+      const livePing = rec && rec.mc && rec.mc.online ? rec.mc : (st === 'running' ? { online: true } : null);
+      const pingKey = `${state.activeServerId}:${st}:${livePing && livePing.online ? (livePing.latencyMs ?? 'on') : 'off'}`;
+      if (mcPingWrap.dataset.pingKey !== pingKey) {
+        mcPingWrap.dataset.pingKey = pingKey;
+        mcPingWrap.replaceChildren(renderMcPingBars(livePing, st === 'running' || st === 'starting'));
+      }
+    }
+    const mcIconWrap = $('#ov-mc-icon');
+    if (mcIconWrap) {
+      const iconKey = `${state.activeServerId || ''}:${state.serverIconVersion || 0}`;
+      if (mcIconWrap.dataset.iconKey !== iconKey) {
+        mcIconWrap.dataset.iconKey = iconKey;
+        const img = el('img', { src: scopePath(`/api/assets/server-icon?v=${state.serverIconVersion || 0}`), alt: '', draggable: 'false' });
+        img.addEventListener('error', () => { mcIconWrap.innerHTML = DEFAULT_GRASS_ICON_SVG; }, { once: true });
+        mcIconWrap.replaceChildren(img);
+      }
+    }
+    const mcMotdEl = $('#ov-mc-motd');
+    if (mcMotdEl) {
+      const rawMotd = getCurrentMotd();
+      if (mcMotdEl.dataset.motdRaw !== rawMotd) {
+        mcMotdEl.dataset.motdRaw = rawMotd;
+        mcMotdEl.replaceChildren(renderMcMotd(rawMotd || 'A Minecraft Server'));
+      }
+    }
     updateUptime();
   }
 
   function updateUptime() {
     const srv = state.status && state.status.server;
+    const isUp = Boolean(srv && srv.alive && srv.startedAt);
+    const formatted = isUp ? fmtDuration(Date.now() - srv.startedAt) : '—';
+    const topWrap = $('#global-uptime');
+    const topOut = $('#global-uptime-text');
+    if (topWrap) topWrap.classList.toggle('hidden', !isUp);
+    if (topOut) topOut.textContent = formatted;
     const out = $('#ov-uptime');
-    if (!out) return;
-    if (srv && srv.alive && srv.startedAt) out.textContent = fmtDuration(Date.now() - srv.startedAt);
-    else out.textContent = '—';
+    if (out) out.textContent = formatted;
+  }
+
+  async function loadOverviewNetworkInfo() {
+    try {
+      state.networkInfo = await api('GET', '/api/network/info');
+      renderHero();
+    } catch { /* optional */ }
   }
 
   function renderSystemMetrics() {
@@ -1560,6 +1898,7 @@
   }
 
   function initModsView() {
+    initModCategoryFilters();
     if (!state.modsInited) {
       state.modsInited = true;
       const install = state.install;
@@ -1837,11 +2176,166 @@
     else if (current && [...sel.options].some((o) => o.value === current)) sel.value = current;
   }
 
-  async function runModSearch(resetOffset = false) {
+  const MOD_CATEGORIES = [
+    ['optimization', 'Optimization'],
+    ['utility', 'Utility'],
+    ['technology', 'Technology'],
+    ['magic', 'Magic'],
+    ['adventure', 'Adventure'],
+    ['worldgen', 'Worldgen'],
+    ['storage', 'Storage'],
+    ['mobs', 'Mobs'],
+    ['food', 'Food'],
+    ['decoration', 'Decoration'],
+    ['economy', 'Economy'],
+    ['management', 'Management'],
+    ['library', 'Library'],
+    ['equipment', 'Equipment'],
+    ['transportation', 'Transportation'],
+    ['game-mechanics', 'Game Mechanics'],
+    ['cursed', 'Cursed'],
+    ['minigame', 'Minigame'],
+    ['social', 'Social'],
+  ];
+
+  function initModCategoryFilters() {
+    const wrap = $('#mod-category-checks');
+    if (!wrap || wrap.children.length) return;
+    if (!Array.isArray(state.search.categories)) state.search.categories = [];
+    for (const [slug, label] of MOD_CATEGORIES) {
+      const cb = el('input', { type: 'checkbox', value: slug });
+      cb.checked = state.search.categories.includes(slug);
+      cb.addEventListener('change', () => {
+        const set = new Set(state.search.categories || []);
+        if (cb.checked) set.add(slug); else set.delete(slug);
+        state.search.categories = [...set];
+        updateModFilterBadge();
+        runModSearch(true);
+      });
+      wrap.append(el('label', { class: 'mod-cat-chip' }, cb, el('span', {}, label)));
+    }
+    updateModFilterBadge();
+  }
+
+  function modActiveFilterItems() {
+    const S = state.search;
+    const items = [];
+    for (const slug of (S.categories || [])) {
+      const found = MOD_CATEGORIES.find(([k]) => k === slug);
+      items.push({
+        label: found ? found[1] : slug,
+        onRemove: () => {
+          S.categories = (S.categories || []).filter((x) => x !== slug);
+          const cb = $(`#mod-category-checks input[value="${CSS.escape(slug)}"]`);
+          if (cb) cb.checked = false;
+          updateModFilterBadge();
+          runModSearch(true);
+        },
+      });
+    }
+    if (S.serverSide && S.serverSide !== 'compatible') {
+      items.push({
+        label: S.serverSide === 'required' ? 'Server required' : 'Incl. client-only',
+        onRemove: () => {
+          S.serverSide = 'compatible';
+          const s = $('#mod-server-side'); if (s) s.value = 'compatible';
+          updateModFilterBadge();
+          runModSearch(true);
+        },
+      });
+    }
+    if (S.environment) {
+      items.push({
+        label: S.environment === 'server_only' ? 'Server only' : 'Client & Server',
+        onRemove: () => {
+          S.environment = '';
+          const s = $('#mod-environment'); if (s) s.value = '';
+          updateModFilterBadge();
+          runModSearch(true);
+        },
+      });
+    }
+    if (Number(S.minDownloads) > 0) {
+      items.push({
+        label: `${Number(S.minDownloads).toLocaleString()}+ downloads`,
+        onRemove: () => {
+          S.minDownloads = 0;
+          const s = $('#mod-min-downloads'); if (s) s.value = '0';
+          updateModFilterBadge();
+          runModSearch(true);
+        },
+      });
+    }
+    if (S.license) {
+      items.push({
+        label: `License: ${S.license}`,
+        onRemove: () => {
+          S.license = '';
+          const s = $('#mod-license'); if (s) s.value = '';
+          updateModFilterBadge();
+          runModSearch(true);
+        },
+      });
+    }
+    if (S.openSource) {
+      items.push({
+        label: 'Open source',
+        onRemove: () => {
+          S.openSource = false;
+          const cb = $('#mod-open-source'); if (cb) cb.checked = false;
+          updateModFilterBadge();
+          runModSearch(true);
+        },
+      });
+    }
+    return items;
+  }
+
+  function updateModFilterBadge() {
+    const items = modActiveFilterItems();
+    const count = items.length;
+    const badge = $('#mod-filters-count');
+    if (badge) {
+      badge.textContent = String(count);
+      badge.classList.toggle('hidden', count === 0);
+    }
+    const chipsWrap = $('#mod-active-chips');
+    if (chipsWrap) {
+      chipsWrap.replaceChildren();
+      chipsWrap.classList.toggle('hidden', count === 0);
+      for (const item of items) {
+        const chip = el('span', { class: 'mod-active-chip' },
+          el('span', {}, item.label),
+          el('button', { type: 'button', class: 'mod-active-chip-x', 'aria-label': `Remove ${item.label}` }, '×')
+        );
+        chip.querySelector('button').addEventListener('click', item.onRemove);
+        chipsWrap.append(chip);
+      }
+    }
+  }
+
+  let modScrollObserver = null;
+  function setupModInfiniteScroll() {
+    const wrap = $('#mod-load-more-wrap');
+    if (!wrap || modScrollObserver || typeof IntersectionObserver === 'undefined') return;
+    modScrollObserver = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      const S = state.search;
+      if (state.view !== 'mods' || S.loading) return;
+      if (S.offset + S.limit < S.total) {
+        S.offset += S.limit;
+        runModSearch(false, true);
+      }
+    }, { rootMargin: '200px' });
+    modScrollObserver.observe(wrap);
+  }
+
+  async function runModSearch(resetOffset = false, append = false) {
+    initModCategoryFilters();
+    setupModInfiniteScroll();
     const loaderSel = $('#mod-loader');
     const mcInput = $('#mod-mc');
     const typeSel = $('#mod-type');
-    const catSel = $('#mod-category');
     const qInput = $('#mod-search-input');
     const sortSel = $('#mod-sort');
     const results = $('#mod-results');
@@ -1851,47 +2345,65 @@
     const projectType = (typeSel && typeSel.value) === 'modpack' ? 'modpack' : 'mod';
     const loader = loaderSel.value || 'fabric';
     const mc = (mcInput && mcInput.value ? mcInput.value : '').trim();
-    const category = (catSel && catSel.value ? catSel.value : '').trim();
+    const categories = Array.isArray(S.categories) ? S.categories : [];
     const q = (qInput && qInput.value ? qInput.value : '').trim();
     const sort = (sortSel && sortSel.value) || 'relevance';
+    const serverSide = ($('#mod-server-side') && $('#mod-server-side').value) || 'compatible';
+    const environment = ($('#mod-environment') && $('#mod-environment').value) || '';
+    const minDownloads = Number(($('#mod-min-downloads') && $('#mod-min-downloads').value) || 0) || 0;
+    const license = ($('#mod-license') && $('#mod-license').value) || '';
+    const openSource = Boolean($('#mod-open-source') && $('#mod-open-source').checked);
     if (resetOffset) S.offset = 0;
-    S.q = q; S.loader = loader; S.mc = mc; S.sort = sort; S.projectType = projectType; S.category = category;
+    S.q = q; S.loader = loader; S.mc = mc; S.sort = sort; S.projectType = projectType;
+    S.serverSide = serverSide; S.environment = environment; S.minDownloads = minDownloads;
+    S.license = license; S.openSource = openSource;
+    updateModFilterBadge();
     S.loading = true;
     S.seq = (S.seq || 0) + 1;
     const seq = S.seq;
     const requestedOffset = S.offset;
     updateModsContext();
     if (empty) empty.classList.add('hidden');
-    results.replaceChildren(...Array.from({ length: 6 }, () => el('div', { class: 'skeleton-card' })));
+    if (!append) results.replaceChildren(...Array.from({ length: 6 }, () => el('div', { class: 'skeleton-card' })));
     const infoEl = $('#mod-results-info');
-    if (infoEl) infoEl.textContent = `Searching Modrinth ${projectType === 'modpack' ? 'modpacks' : 'server-compatible mods'}…`;
+    if (infoEl && !append) infoEl.textContent = `Searching Modrinth ${projectType === 'modpack' ? 'modpacks' : (serverSide === 'all' ? 'mods' : 'server-compatible mods')}…`;
     updateModsPager();
     const params = new URLSearchParams({
       type: projectType,
       loader,
       sort,
-      serverSide: 'compatible',
+      serverSide,
       limit: String(S.limit),
       offset: String(requestedOffset),
     });
     if (q) params.set('q', q);
     if (mc) params.set('mc', mc);
-    if (category) params.set('categories', category);
+    if (categories.length) params.set('categories', categories.join(','));
+    if (environment) params.set('environment', environment);
+    if (minDownloads > 0) params.set('minDownloads', String(minDownloads));
+    if (license) params.set('license', license);
+    if (openSource) params.set('openSource', 'true');
     try {
       const data = await api('GET', `/api/modrinth/search?${params.toString()}`);
       if (S.seq !== seq) return;
       S.loading = false;
       S.total = Number(data && data.total) || 0;
-      S.hits = data && Array.isArray(data.hits) ? data.hits : [];
+      const newHits = data && Array.isArray(data.hits) ? data.hits : [];
       S.offset = requestedOffset;
+      if (append) {
+        const existingIds = new Set((S.hits || []).map((h) => h.projectId));
+        S.hits = [...(S.hits || []), ...newHits.filter((h) => !existingIds.has(h.projectId))];
+      } else {
+        S.hits = newHits;
+      }
       renderModResults();
+      const lm = $('#mod-load-more-wrap');
+      if (lm) lm.classList.toggle('hidden', S.offset + S.limit >= S.total || !S.hits.length);
     } catch (err) {
       if (S.seq !== seq) return;
       S.loading = false;
-      S.hits = [];
-      S.total = 0;
-      results.replaceChildren();
-      if (empty) {
+      if (!append) { S.hits = []; S.total = 0; results.replaceChildren(); }
+      if (empty && !append) {
         const h3 = empty.querySelector('h3');
         const p = empty.querySelector('p');
         if (h3) h3.textContent = 'Search failed';
@@ -1927,8 +2439,9 @@
     if (infoEl) {
       const from = S.offset + 1;
       const to = Math.min(S.offset + S.limit, S.total);
-      const label = S.projectType === 'modpack' ? 'modpacks' : 'server mods';
-      infoEl.textContent = `${from}–${to} of ${fmtNum(S.total)} ${label} · ${loaderLabel(S.loader)}${S.mc ? ` · MC ${S.mc}` : ''}`;
+      const label = S.projectType === 'modpack' ? 'modpacks' : (S.serverSide === 'all' ? 'mods' : (S.serverSide === 'required' ? 'server-required mods' : 'server mods'));
+      const filteredSuffix = Number(S.minDownloads) > 0 ? ` (page filtered: ${S.hits.length} match ${fmtNum(S.minDownloads)}+ dl)` : '';
+      infoEl.textContent = `${from}–${to} of ${fmtNum(S.total)} ${label} · ${loaderLabel(S.loader)}${S.mc ? ` · MC ${S.mc}` : ''}${filteredSuffix}`;
     }
     for (const hit of S.hits) results.append(buildModCard(hit));
   }
@@ -1945,9 +2458,21 @@
     );
     const desc = el('div', { class: 'mod-desc', title: hit.description || '' }, hit.description || 'No description provided.');
     const tags = el('div', { class: 'mod-tags' });
+    const SERVER_SIDE_LABELS = {
+      required: ['Server required', 'tag-ok'],
+      optional: ['Client & server', 'tag'],
+      unsupported: ['Client only', 'tag-warn'],
+    };
     if (isPack) tags.append(el('span', { class: 'tag tag-accent' }, 'Modpack'));
-    else if (hit.serverSide) tags.append(el('span', { class: 'tag tag-ok' }, `Server: ${hit.serverSide}`));
-    for (const cat of (hit.categories || []).slice(0, 3)) tags.append(el('span', { class: 'tag' }, String(cat)));
+    else if (hit.serverSide) {
+      const [lbl, cls] = SERVER_SIDE_LABELS[hit.serverSide] || [`Server: ${hit.serverSide}`, 'tag'];
+      tags.append(el('span', { class: `tag ${cls}` }, lbl));
+    }
+    if (!isPack && hit.clientSide === 'unsupported') tags.append(el('span', { class: 'tag tag-accent' }, 'Server only'));
+    for (const cat of (hit.categories || []).slice(0, 3)) {
+      const found = MOD_CATEGORIES.find(([slug]) => slug === cat);
+      tags.append(el('span', { class: 'tag' }, found ? found[1] : String(cat)));
+    }
     for (const v of (hit.versions || []).slice(0, 2)) tags.append(el('span', { class: 'tag' }, `MC ${v}`));
     const foot = el('div', { class: 'mod-card-foot' },
       el('div', { class: 'mod-stats' }, `${fmtNum(hit.downloads)} downloads`),
@@ -1966,7 +2491,7 @@
     const modeClean = el('input', { type: 'radio', name: 'mp-mode', value: 'clean', checked: true });
     const modeMerge = el('input', { type: 'radio', name: 'mp-mode', value: 'merge' });
     const body = el('div', { class: 'stack-sm' },
-      el('p', { style: 'margin:0;color:var(--text-1);font-size:13px' },
+      el('p', { style: 'margin:0;color:var(--text);font-size:13px' },
         `Install "${hit.title || hit.slug}"? Everything downloads and stages first while your server runs, then the server stops safely, swaps files, and restarts.`),
       el('label', { class: 'check-inline' }, snapCheck, el('span', {}, 'Take a software snapshot first (recommended)')),
       el('div', { class: 'mp-mode-box' },
@@ -2108,7 +2633,7 @@
     );
     const modal = openModal({
       title: `Swap “${name}”`,
-      subtitle: `Replacing ${mod.filename} atomically once the new JAR is verified.`,
+      subtitle: `Replaces ${mod.filename} once the new version finishes downloading.`,
       body,
       wide: true,
       actions: [{ label: 'Close', class: 'btn btn-ghost' }],
@@ -2218,16 +2743,103 @@
 
   async function loadSnapshots() {
     if (state.snapshotsLoading) return;
+    const swSeq = state.switchSeq;
     state.snapshotsLoading = true;
     try {
       const data = await api('GET', '/api/snapshots');
+      if (swSeq !== state.switchSeq) return;
       state.snapshots = data;
       renderSnapshots();
     } catch (err) {
-      if (state.view === 'version') reportError(err, 'Failed to load server snapshots');
+      if (swSeq === state.switchSeq && state.view === 'version') reportError(err, 'Failed to load server snapshots');
     } finally {
-      state.snapshotsLoading = false;
+      if (swSeq === state.switchSeq) state.snapshotsLoading = false;
     }
+  }
+
+  async function openSnapshotBrowser(kind, id, titleText) {
+    let curPath = '';
+    const crumb = el('div', { class: 'snap-crumb mono' });
+    const listWrap = el('div', { class: 'snap-file-list' });
+    const statusLine = el('div', { class: 'inline-hint', style: 'margin:0' }, 'Loading snapshot tree…');
+
+    async function loadDir(p) {
+      curPath = p || '';
+      crumb.replaceChildren(
+        btn('/', 'btn btn-ghost btn-sm', { onClick: () => loadDir('') })
+      );
+      if (curPath) {
+        const parts = curPath.split('/');
+        let acc = '';
+        for (const part of parts) {
+          acc = acc ? `${acc}/${part}` : part;
+          const target = acc;
+          crumb.append(el('span', { class: 'crumb-sep' }, '/'), btn(part, 'btn btn-ghost btn-sm', { onClick: () => loadDir(target) }));
+        }
+      }
+      statusLine.textContent = 'Reading restic index…';
+      listWrap.replaceChildren();
+      try {
+        const data = await api('GET', `/api/${kind}/${encodeURIComponent(id)}/files?path=${encodeURIComponent(curPath)}`);
+        const entries = Array.isArray(data.entries) ? data.entries : [];
+        statusLine.textContent = `${entries.length} item${entries.length === 1 ? '' : 's'}${curPath ? ` in /${curPath}` : ' at root'}`;
+        if (!entries.length) {
+          listWrap.append(el('p', { class: 'inline-hint' }, 'Folder is empty.'));
+          return;
+        }
+        for (const ent of entries) {
+          const row = el('div', { class: 'snap-file-row' });
+          if (ent.type === 'dir') {
+            row.append(
+              el('button', { class: 'snap-file-name is-dir', type: 'button', onClick: () => loadDir(ent.path) }, `📁 ${ent.name}`),
+              el('span', { class: 'snap-file-meta' }, 'Folder')
+            );
+          } else {
+            const dlUrl = scopePath(`/api/${kind}/${encodeURIComponent(id)}/file-download?path=${encodeURIComponent(ent.path)}`);
+            const dl = el('a', { class: 'btn btn-ghost btn-sm', href: dlUrl, download: ent.name }, 'Download');
+            const rst = btn('Restore file', 'btn btn-secondary btn-sm', {
+              onClick: async () => {
+                try {
+                  const res = await api('POST', `/api/${kind}/${encodeURIComponent(id)}/file-restore`, { path: ent.path });
+                  if (res && res.undoAvailable) {
+                    toast(`Restored ${ent.name} — undo copy saved`, 'success', 5500);
+                    statusLine.replaceChildren(
+                      el('span', {}, `Restored /${ent.path} · `),
+                      btn('Undo restore', 'btn btn-ghost btn-sm', { onClick: async () => {
+                        await api('POST', '/api/files/undo', { path: ent.path });
+                        toast(`Reverted ${ent.name} to previous version`, 'info');
+                        statusLine.textContent = `Undid restore of /${ent.path}`;
+                      } })
+                    );
+                  } else {
+                    toast(`Restored ${ent.name}`, 'success');
+                    statusLine.textContent = `Restored /${ent.path}`;
+                  }
+                } catch (err) {
+                  reportError(err, 'Could not restore file');
+                }
+              },
+            });
+            row.append(
+              el('span', { class: 'snap-file-name mono' }, ent.name),
+              el('span', { class: 'snap-file-meta' }, fmtBytes(ent.size || 0)),
+              el('div', { class: 'snap-file-actions' }, dl, rst)
+            );
+          }
+          listWrap.append(row);
+        }
+      } catch (err) {
+        statusLine.textContent = err.message || 'Could not browse snapshot';
+      }
+    }
+
+    openModal({
+      title: `Snapshot Browser · ${titleText}`,
+      subtitle: 'Download or selectively restore individual files (creates an automatic undo copy)',
+      body: el('div', { class: 'stack-sm' }, crumb, statusLine, listWrap),
+      actions: [{ label: 'Close', class: 'btn btn-primary' }],
+    });
+    loadDir('');
   }
 
   function renderSnapshots() {
@@ -2248,15 +2860,22 @@
         snap.auto ? el('span', { class: 'badge badge-muted' }, 'Auto') : null
       );
       const meta = el('div', { class: 'backup-meta' },
-        el('span', {}, fmtDate(snap.createdAt)),
-        el('span', {}, fmtBytes(snap.sizeBytes)),
+        el('span', {}, fmtDateTime(snap.createdAt)),
+        el('span', {}, snap.engine === 'restic' ? `+${fmtBytes(snap.sizeBytes)} delta${snap.originalBytes ? ` (${fmtBytes(snap.originalBytes)} full)` : ''}` : fmtBytes(snap.sizeBytes)),
+        snap.engine === 'legacy' ? el('span', { class: 'badge badge-warn' }, 'Legacy .tar.gz') : null,
         snap.modCount ? el('span', {}, `${snap.modCount} mod${snap.modCount === 1 ? '' : 's'}`) : null,
         snap.pluginCount ? el('span', {}, `${snap.pluginCount} plugin${snap.pluginCount === 1 ? '' : 's'}`) : null,
         snap.loaderVersion ? el('span', {}, `Loader ${snap.loaderVersion}`) : null
       );
-      const dl = el('a', { class: 'btn btn-secondary btn-sm', href: scopePath(`/api/snapshots/${encodeURIComponent(snap.id)}/download`), download: `${snap.id}.tar.gz` }, 'Download');
+      const dlExt = snap.engine === 'restic' ? 'zip' : 'tar.gz';
+      const dlLabel = snap.engine === 'restic' ? 'Download ZIP' : 'Download .tar.gz';
+      const dl = el('a', { class: 'btn btn-secondary btn-sm', href: scopePath(`/api/snapshots/${encodeURIComponent(snap.id)}/download`), download: `${snap.id}.${dlExt}` }, dlLabel);
       dl.prepend(el('span', { class: 'btn-icon', html: iconHtml('download') }));
       const actions = el('div', { class: 'backup-actions' },
+        snap.engine === 'restic' ? btn('Browse files', 'btn btn-ghost btn-sm', {
+          icon: 'folder',
+          onClick: () => openSnapshotBrowser('snapshots', snap.id, snap.label || snap.id),
+        }) : null,
         dl,
         btn('Restore / Switch', 'btn btn-primary btn-sm', {
           icon: 'restart',
@@ -2479,12 +3098,15 @@
       if (badge) badge.classList.add('hidden');
       return;
     }
+    const loaderKey = String(install.loader || '').toLowerCase();
+    const loaderAccent = (LOADER_INFO[loaderKey] && LOADER_INFO[loaderKey].accent) || '#34d399';
+    const loaderGlyph = ({ fabric: 'mods', forge: 'shield', neoforge: 'shield', paper: 'edit', vanilla: 'cube' })[loaderKey] || 'cube';
     if (badge) badge.classList.toggle('hidden', !install.inferred);
-    const hero = el('div', { class: 'version-hero' },
-      el('div', { class: 'loader-logo', html: iconHtml('cube') }),
+    const hero = el('div', { class: 'version-hero', style: `--loader-accent:${loaderAccent}` },
+      el('div', { class: 'loader-logo', style: `color:${loaderAccent};border-color:${loaderAccent}44;background:${loaderAccent}18`, html: iconHtml(loaderGlyph) }),
       el('div', {},
         el('div', { class: 'version-hero-title' }, `${loaderLabel(install.loader)}${install.mcVersion ? ` · ${install.mcVersion}` : ''}`),
-        el('div', { class: 'version-hero-sub' }, install.inferred ? 'Detected from existing server files' : 'Installed from the panel')
+        el('div', { class: 'version-hero-sub' }, install.inferred ? 'Found in existing server files' : 'Installed from the panel')
       )
     );
     const kv = el('div', { class: 'kv-list' });
@@ -2495,7 +3117,7 @@
     else add('Loader version', install.loaderVersion || '—');
     if (install.installerVersion) add('Installer', install.installerVersion);
     add('Launcher', install.argsFile ? `@${install.argsFile}` : (install.jar || 'server-launch.jar'));
-    add('Installed', install.installedAt ? new Date(install.installedAt).toLocaleString() : 'Detected');
+    if (install.installedAt) add('Installed', new Date(install.installedAt).toLocaleString());
     box.append(hero, kv);
   }
 
@@ -2611,14 +3233,16 @@
   }
 
   async function loadConfig() {
+    const swSeq = state.switchSeq;
     try {
       const data = await api('GET', '/api/settings');
+      if (swSeq !== state.switchSeq) return;
       applyConfigData(data);
       state.cfgRestartRequired = false;
       renderConfig();
       updateCfgRestartNote();
     } catch (err) {
-      reportError(err, 'Failed to load configuration');
+      if (swSeq === state.switchSeq) reportError(err, 'Failed to load configuration');
     }
   }
 
@@ -2626,12 +3250,13 @@
     const key = field.key;
     const meta = field.meta || { key, label: key, type: 'string', control: 'text', description: '' };
     const rawValue = state.config.draft[key] != null ? state.config.draft[key] : (state.config.properties[key] || '');
-    const str = String(rawValue);
+    let str = String(rawValue);
     const update = (v, node) => {
       if (!state.config) return;
       state.config.draft[key] = v;
       const item = node && node.closest ? node.closest('.cfg-item') : null;
       if (item) item.classList.toggle('dirty', String(v) !== String(state.config.properties[key] || ''));
+      updateFloatingSaveBar();
     };
     let input;
     const control = meta.control || 'text';
@@ -2697,12 +3322,12 @@
       });
       input.value = str;
     }
+    let datalistEl = null;
     if (meta.suggestions && Array.isArray(meta.suggestions) && input.tagName === 'INPUT') {
       const listId = `cfg-suggest-${key.replace(/[^A-Za-z0-9_-]/g, '-')}`;
-      const dl = el('datalist', { id: listId });
-      for (const s of meta.suggestions) dl.append(el('option', { value: s }));
+      datalistEl = el('datalist', { id: listId });
+      for (const s of meta.suggestions) datalistEl.append(el('option', { value: s }));
       input.setAttribute('list', listId);
-      input.after(dl);
     }
     const head = el('div', { class: 'cfg-item-head' },
       el('div', { class: 'cfg-label-wrap' },
@@ -2717,6 +3342,7 @@
     const body = [
       head,
       input,
+      datalistEl,
       meta.description ? el('p', { class: 'cfg-desc' }, meta.description) : null,
       meta.min !== undefined || meta.max !== undefined ? el('p', { class: 'cfg-range' }, `Range: ${meta.min ?? '—'} – ${meta.max ?? '∞'}`) : null,
       meta.patternHint ? el('p', { class: 'cfg-range' }, meta.patternHint) : null,
@@ -2810,7 +3436,52 @@
     probe.src = url;
   }
 
-  function openServerIconEditor() {
+  function getCurrentMotd() {
+    if (state.config && state.config.properties && state.config.properties.motd != null) {
+      return String(state.config.properties.motd);
+    }
+    if (state.settingsSummary && state.settingsSummary.motd != null) {
+      return String(state.settingsSummary.motd);
+    }
+    return '';
+  }
+
+  async function saveMotdDirect(nextVal) {
+    const res = await api('PUT', '/api/settings', { properties: { motd: nextVal } });
+    const savedProps = (res && res.properties) || {};
+    const savedMotd = savedProps.motd != null ? String(savedProps.motd) : nextVal;
+    if (!state.settingsSummary) state.settingsSummary = {};
+    state.settingsSummary.motd = savedMotd;
+    if (state.config && state.config.properties) {
+      const wasDirty = isConfigDirty();
+      const prevMotd = state.config.properties.motd;
+      const prevDraft = state.config.draft && state.config.draft.motd;
+      state.config.properties.motd = savedMotd;
+      if (state.config.draft && (prevDraft === prevMotd || prevDraft == null)) {
+        state.config.draft.motd = savedMotd;
+      }
+      if (!wasDirty && res.raw != null) state.config.raw = res.raw;
+      if (state.view === 'settings') renderConfig();
+    }
+    if (res && res.restartRequired) state.cfgRestartRequired = true;
+    renderHero();
+    loadServers().catch(() => {});
+    updateFloatingSaveBar();
+    toast(res && res.restartRequired ? 'MOTD saved. Restart the server to update it in-game.' : 'MOTD saved.', 'success', 4500);
+  }
+
+  async function openOverviewMotdEditor() {
+    if (!state.settingsSummary && !(state.config && state.config.properties)) {
+      await ensureSettingsSummary();
+    }
+    openMotdEditor(getCurrentMotd(), saveMotdDirect, {
+      saveLabel: 'Save MOTD',
+      subtitle: 'Live Minecraft multiplayer server list preview — saves directly to server.properties',
+    });
+  }
+
+  function openServerIconEditor(opts = {}) {
+    const onUpdated = typeof opts.onUpdated === 'function' ? opts.onUpdated : null;
     let img = null;
     let zoom = 1;
     let rot = 0; // degrees (0, 90, 180, 270)
@@ -2924,7 +3595,10 @@
           class: 'btn btn-danger-soft',
           onClick: async () => {
             await api('DELETE', '/api/assets/server-icon');
+            state.serverIconVersion = Date.now();
             syncBrowserFavicon();
+            renderHero();
+            if (onUpdated) onUpdated();
             loadServers().catch(() => {});
             toast('Reverted to default server icon', 'success');
           },
@@ -2938,7 +3612,10 @@
             if (!img) throw new Error('Choose an image first');
             const dataUrl = preview.toDataURL('image/png');
             await api('POST', '/api/assets/server-icon', { dataUrl });
+            state.serverIconVersion = Date.now();
             syncBrowserFavicon();
+            renderHero();
+            if (onUpdated) onUpdated();
             loadServers().catch(() => {});
             toast('Saved server-icon.png (restart MC to broadcast in-game)', 'success');
           },
@@ -2947,96 +3624,825 @@
     });
   }
 
-  function openMotdEditor(initialRaw, onSave) {
-    const textarea = el('textarea', {
-      class: 'input motd-textarea',
-      rows: '2',
-      maxlength: '240',
-      placeholder: 'Line 1\\nLine 2',
-      spellcheck: 'false',
-    });
-    textarea.value = String(initialRaw || '').replace(/\\n/g, '\n');
-    const previewMotd = el('div', { class: 'mc-srv-motd motd-preview-lines' });
-    const updatePreview = () => {
-      previewMotd.replaceChildren(renderMcMotd(textarea.value || 'A Minecraft Server'));
-    };
-    textarea.addEventListener('input', updatePreview);
-
-    const insertCode = (code) => {
-      const start = textarea.selectionStart ?? textarea.value.length;
-      const end = textarea.selectionEnd ?? textarea.value.length;
-      textarea.value = textarea.value.slice(0, start) + code + textarea.value.slice(end);
-      textarea.selectionStart = textarea.selectionEnd = start + code.length;
-      textarea.focus();
-      updatePreview();
-    };
-
-    const swatches = el('div', { class: 'motd-swatches' });
-    for (const [code, hex] of Object.entries(MC_COLORS)) {
-      const sw = el('button', {
-        class: 'motd-swatch',
-        type: 'button',
-        title: `§${code} (${hex})`,
-        style: `background:${hex}`,
-        onClick: () => insertCode(`§${code}`),
-      });
-      swatches.append(sw);
+  function isConfigDirty() {
+    if (!state.config || !state.config.properties) return false;
+    const rawEl = $('#cfg-raw');
+    if (rawEl && rawEl.value !== (state.config.raw || '')) return true;
+    for (const key of state.config.entries || []) {
+      const orig = String(state.config.properties[key] || '');
+      const draft = state.config.draft && state.config.draft[key] != null ? String(state.config.draft[key]) : orig;
+      if (draft !== orig) return true;
     }
-    const hexPicker = el('input', { type: 'color', value: '#55ff55', title: 'Custom hex color (MC 1.16+)', class: 'motd-hex-picker' });
-    hexPicker.addEventListener('change', () => insertCode(`&${hexPicker.value}`));
+    return false;
+  }
 
-    const fmtBar = el('div', { class: 'motd-fmt-bar' },
-      btn('B', 'btn btn-secondary btn-sm', { title: 'Bold (§l)', onClick: () => insertCode('§l') }),
-      btn('I', 'btn btn-secondary btn-sm', { title: 'Italic (§o)', onClick: () => insertCode('§o') }),
-      btn('U', 'btn btn-secondary btn-sm', { title: 'Underline (§n)', onClick: () => insertCode('§n') }),
-      btn('S', 'btn btn-secondary btn-sm', { title: 'Strike (§m)', onClick: () => insertCode('§m') }),
-      btn('Reset', 'btn btn-ghost btn-sm', { title: 'Reset (§r)', onClick: () => insertCode('§r') }),
-      hexPicker
+  function isFilesDirty() {
+    const ta = $('#files-textarea');
+    return Boolean(filesState && filesState.activePath && filesState.editable && ta && ta.value !== filesState.original);
+  }
+
+  function updateFloatingSaveBar() {
+    const bar = $('#floating-save-bar');
+    const txt = $('#floating-save-text');
+    if (!bar) return;
+    const cfgDirty = isConfigDirty();
+    const fileDirty = isFilesDirty();
+    const show = cfgDirty || fileDirty;
+    bar.classList.toggle('hidden', !show);
+    if (!show || !txt) return;
+    if (fileDirty && cfgDirty) txt.textContent = 'Unsaved config & file changes';
+    else if (fileDirty) txt.textContent = `Unsaved changes in ${filesState.activePath}`;
+    else txt.textContent = 'Unsaved server settings';
+  }
+
+  const MC_COLOR_META = [
+    ['0', '#000000', 'Black'],
+    ['1', '#0000aa', 'Dark Blue'],
+    ['2', '#00aa00', 'Dark Green'],
+    ['3', '#00aaaa', 'Dark Aqua'],
+    ['4', '#aa0000', 'Dark Red'],
+    ['5', '#aa00aa', 'Dark Purple'],
+    ['6', '#ffaa00', 'Gold'],
+    ['7', '#aaaaaa', 'Gray'],
+    ['8', '#555555', 'Dark Gray'],
+    ['9', '#5555ff', 'Blue'],
+    ['a', '#55ff55', 'Green'],
+    ['b', '#55ffff', 'Aqua'],
+    ['c', '#ff5555', 'Red'],
+    ['d', '#ff55ff', 'Light Purple'],
+    ['e', '#ffff55', 'Yellow'],
+    ['f', '#ffffff', 'White'],
+  ];
+  const HEX_TO_MC_CODE = Object.fromEntries(MC_COLOR_META.map(([code, hex]) => [hex.toLowerCase(), code]));
+  const DEFAULT_MOTD_STYLE = { color: '#aaaaaa', bold: false, italic: false, under: false, strike: false, obf: false };
+
+  function parseMotdLineToChars(rawLine) {
+    const line = String(rawLine || '');
+    const chars = [];
+    let cur = { ...DEFAULT_MOTD_STYLE };
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if ((ch === '§' || ch === '&') && i + 1 < line.length) {
+        const code = line[i + 1].toLowerCase();
+        if (ch === '&' && code === '#' && /^[0-9a-f]{6}$/i.test(line.slice(i + 2, i + 8))) {
+          cur = { ...DEFAULT_MOTD_STYLE, color: `#${line.slice(i + 2, i + 8).toLowerCase()}` };
+          i += 7;
+          continue;
+        }
+        if (ch === '§' && code === 'x' && i + 13 < line.length) {
+          const hm = line.slice(i + 2, i + 14).match(/^§([0-9a-f])§([0-9a-f])§([0-9a-f])§([0-9a-f])§([0-9a-f])§([0-9a-f])$/i);
+          if (hm) {
+            cur = { ...DEFAULT_MOTD_STYLE, color: `#${hm.slice(1).join('').toLowerCase()}` };
+            i += 13;
+            continue;
+          }
+        }
+        if (MC_COLORS[code]) {
+          cur = { ...DEFAULT_MOTD_STYLE, color: MC_COLORS[code].toLowerCase() };
+          i++;
+          continue;
+        }
+        if (code === 'l') { cur = { ...cur, bold: true }; i++; continue; }
+        if (code === 'o') { cur = { ...cur, italic: true }; i++; continue; }
+        if (code === 'n') { cur = { ...cur, under: true }; i++; continue; }
+        if (code === 'm') { cur = { ...cur, strike: true }; i++; continue; }
+        if (code === 'k') { cur = { ...cur, obf: true }; i++; continue; }
+        if (code === 'r') { cur = { ...DEFAULT_MOTD_STYLE }; i++; continue; }
+      }
+      chars.push({ ch, ...cur });
+    }
+    return chars;
+  }
+
+  function serializeCharsToMotdLine(chars) {
+    if (!chars.length) return '';
+    let out = '';
+    let prev = { ...DEFAULT_MOTD_STYLE };
+    let hasEmittedStyle = false;
+    const emitColor = (hex) => {
+      const h = String(hex || '#aaaaaa').toLowerCase();
+      if (HEX_TO_MC_CODE[h]) out += `§${HEX_TO_MC_CODE[h]}`;
+      else out += `&${h}`;
+    };
+    for (const c of chars) {
+      const isPlainSpace = c.ch === ' ' && !c.under && !c.strike;
+      if (isPlainSpace) {
+        out += ' ';
+        continue;
+      }
+      const color = String(c.color || '#aaaaaa').toLowerCase();
+      const turnedOffFmt = (prev.bold && !c.bold) || (prev.italic && !c.italic) || (prev.under && !c.under) || (prev.strike && !c.strike) || (prev.obf && !c.obf);
+      const colorChanged = color !== prev.color;
+      if (colorChanged || turnedOffFmt || (!hasEmittedStyle && color !== DEFAULT_MOTD_STYLE.color)) {
+        if (color === DEFAULT_MOTD_STYLE.color && !c.bold && !c.italic && !c.under && !c.strike && !c.obf) {
+          out += '§r';
+        } else {
+          emitColor(color);
+        }
+        prev = { color, bold: false, italic: false, under: false, strike: false, obf: false };
+        hasEmittedStyle = true;
+      }
+      if (c.bold && !prev.bold) { out += '§l'; prev.bold = true; hasEmittedStyle = true; }
+      if (c.italic && !prev.italic) { out += '§o'; prev.italic = true; hasEmittedStyle = true; }
+      if (c.under && !prev.under) { out += '§n'; prev.under = true; hasEmittedStyle = true; }
+      if (c.strike && !prev.strike) { out += '§m'; prev.strike = true; hasEmittedStyle = true; }
+      if (c.obf && !prev.obf) { out += '§k'; prev.obf = true; hasEmittedStyle = true; }
+      out += c.ch;
+    }
+    return out;
+  }
+
+  function renderRichMotdLine(targetEl, chars) {
+    targetEl.replaceChildren();
+    if (!chars.length) return;
+    let runStyle = null;
+    let buf = '';
+    const sameStyle = (a, b) => a && b
+      && a.color === b.color && a.bold === b.bold && a.italic === b.italic
+      && a.under === b.under && a.strike === b.strike && a.obf === b.obf;
+    const flush = () => {
+      if (!buf || !runStyle) return;
+      const styles = [`color:${runStyle.color || '#aaaaaa'}`];
+      if (runStyle.bold) styles.push('font-weight:700');
+      if (runStyle.italic) styles.push('font-style:italic');
+      const dec = [];
+      if (runStyle.under) dec.push('underline');
+      if (runStyle.strike) dec.push('line-through');
+      if (dec.length) styles.push(`text-decoration:${dec.join(' ')}`);
+      targetEl.append(el('span', { class: runStyle.obf ? 'mc-obf' : undefined, style: styles.join(';') }, buf));
+      buf = '';
+    };
+    for (const c of chars) {
+      if (!sameStyle(runStyle, c)) {
+        flush();
+        runStyle = c;
+      }
+      buf += c.ch;
+    }
+    flush();
+  }
+
+  function getSelectionInEditable(rootEl) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const range = sel.getRangeAt(0);
+    if (!rootEl.contains(range.startContainer) || !rootEl.contains(range.endContainer)) return null;
+    const countTo = (node, offset) => {
+      const pre = document.createRange();
+      pre.selectNodeContents(rootEl);
+      pre.setEnd(node, offset);
+      return pre.toString().length;
+    };
+    const a = countTo(range.startContainer, range.startOffset);
+    const b = countTo(range.endContainer, range.endOffset);
+    return { start: Math.min(a, b), end: Math.max(a, b) };
+  }
+
+  function setSelectionInEditable(rootEl, start, end = start) {
+    const total = rootEl.textContent.length;
+    const s = Math.max(0, Math.min(total, start));
+    const e = Math.max(s, Math.min(total, end));
+    const findPos = (idx) => {
+      const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+      let pos = 0;
+      let node;
+      let lastText = null;
+      while ((node = walker.nextNode())) {
+        const len = node.nodeValue.length;
+        if (idx <= pos + len) return [node, idx - pos];
+        pos += len;
+        lastText = node;
+      }
+      if (lastText) return [lastText, lastText.nodeValue.length];
+      return [rootEl, 0];
+    };
+    const range = document.createRange();
+    const [sn, so] = findPos(s);
+    const [en, eo] = findPos(e);
+    range.setStart(sn, so);
+    range.setEnd(en, eo);
+    const sel = window.getSelection();
+    if (sel) {
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  }
+
+  function openMotdEditor(initialRaw, onSave, opts = {}) {
+    const rawNormalized = String(initialRaw || '').replace(/\\n/g, '\n');
+    const initParts = rawNormalized.split('\n');
+    const MAX_VISIBLE = 72;
+    const lines = [
+      parseMotdLineToChars(initParts[0] || '').slice(0, MAX_VISIBLE),
+      parseMotdLineToChars(initParts.slice(1).join(' ') || '').slice(0, MAX_VISIBLE),
+    ];
+    let brush = { ...(lines[0][lines[0].length - 1] || DEFAULT_MOTD_STYLE) };
+    delete brush.ch;
+    let activeLine = 0;
+    let lastSel = { line: 0, start: lines[0].length, end: lines[0].length };
+    let isComposing = false;
+    const undoStack = [];
+    let lastTypingPushAt = 0;
+
+    const snapshot = () => ({
+      lines: [lines[0].map((c) => ({ ...c })), lines[1].map((c) => ({ ...c }))],
+      activeLine,
+      lastSel: { ...lastSel },
+    });
+    const pushUndo = (coalesceTyping = false) => {
+      const now = Date.now();
+      if (coalesceTyping && now - lastTypingPushAt < 700 && undoStack.length) return;
+      lastTypingPushAt = coalesceTyping ? now : 0;
+      undoStack.push(snapshot());
+      if (undoStack.length > 40) undoStack.shift();
+      syncUndoBtn();
+    };
+    const getCombined = () => {
+      const s1 = serializeCharsToMotdLine(lines[0]);
+      const s2 = serializeCharsToMotdLine(lines[1]);
+      return s2.length ? `${s1}\n${s2}` : s1;
+    };
+
+    const lineEls = [
+      el('div', {
+        class: 'motd-rich-line',
+        contenteditable: 'true',
+        role: 'textbox',
+        'aria-label': 'MOTD Line 1',
+        spellcheck: 'false',
+        dataset: { line: '0', placeholder: 'Type line 1 (e.g. My Survival Server)' },
+      }),
+      el('div', {
+        class: 'motd-rich-line',
+        contenteditable: 'true',
+        role: 'textbox',
+        'aria-label': 'MOTD Line 2',
+        spellcheck: 'false',
+        dataset: { line: '1', placeholder: 'Type line 2 (optional)' },
+      }),
+    ];
+
+    const rawBadge = el('code', { class: 'motd-raw-preview' });
+    const rawLenBadge = el('span', { class: 'motd-char-count' });
+    const selectionHint = el('span', { class: 'motd-sel-hint' }, 'Select text to style');
+    const customColorInp = el('input', {
+      type: 'color',
+      value: brush.color || '#55ff55',
+      class: 'motd-custom-color-inp',
+      title: 'Custom hex color',
+      'aria-label': 'Custom hex color',
+    });
+    const customSwatchDot = el('span', { class: 'motd-custom-dot', style: `background:${brush.color || '#55ff55'}` });
+    const customHexLabel = el('span', { class: 'motd-custom-hex' }, (brush.color || '#55ff55').toUpperCase());
+
+    const gradStart = el('input', { type: 'color', value: '#34d399', class: 'motd-hex-picker', title: 'Gradient start color', 'aria-label': 'Gradient start color' });
+    const gradEnd = el('input', { type: 'color', value: '#38bdf8', class: 'motd-hex-picker', title: 'Gradient end color', 'aria-label': 'Gradient end color' });
+    const gradBar = el('div', { class: 'motd-grad-bar' });
+    const syncGradBar = () => {
+      gradBar.style.background = `linear-gradient(90deg, ${gradStart.value}, ${gradEnd.value})`;
+    };
+    gradStart.addEventListener('input', syncGradBar);
+    gradEnd.addEventListener('input', syncGradBar);
+    syncGradBar();
+
+    const swatchBtns = new Map();
+    const fmtBtns = {};
+    let undoBtn = null;
+    const syncUndoBtn = () => { if (undoBtn) undoBtn.disabled = undoStack.length === 0; };
+
+    const getEffectiveStyle = () => {
+      const sel = getSelectionInEditable(lineEls[activeLine]) || (lastSel.line === activeLine ? lastSel : null);
+      if (sel && sel.end > sel.start && lines[activeLine][sel.start]) {
+        return { ...lines[activeLine][sel.start] };
+      }
+      if (sel && sel.start > 0 && lines[activeLine][sel.start - 1]) {
+        return { ...brush };
+      }
+      return { ...brush };
+    };
+
+    const syncToolbarState = () => {
+      const liveSel = getSelectionInEditable(lineEls[activeLine]);
+      const sel = liveSel || (lastSel.line === activeLine ? lastSel : null);
+      if (sel && sel.end > sel.start) {
+        selectionHint.textContent = `${sel.end - sel.start} selected · Line ${activeLine + 1}`;
+        selectionHint.classList.add('has-sel');
+      } else {
+        selectionHint.textContent = `Typing on Line ${activeLine + 1} · drag to select`;
+        selectionHint.classList.remove('has-sel');
+      }
+      const st = getEffectiveStyle();
+      const curHex = String(st.color || '#aaaaaa').toLowerCase();
+      for (const [hex, b] of swatchBtns.entries()) {
+        b.classList.toggle('active', hex === curHex);
+      }
+      customSwatchDot.style.background = curHex;
+      customHexLabel.textContent = curHex.toUpperCase();
+      if (/^#[0-9a-f]{6}$/i.test(curHex)) customColorInp.value = curHex;
+      for (const key of ['bold', 'italic', 'under', 'strike', 'obf']) {
+        if (fmtBtns[key]) fmtBtns[key].classList.toggle('active', Boolean(st[key]));
+      }
+      lineEls.forEach((le, i) => le.classList.toggle('is-active', i === activeLine));
+    };
+
+    const updateRawOutput = () => {
+      const combined = getCombined();
+      const rawStr = combined.replace(/\n/g, '\\n');
+      rawBadge.textContent = rawStr || '(empty)';
+      const len = combined.length;
+      rawLenBadge.textContent = `${len} / 300`;
+      rawLenBadge.classList.toggle('is-near', len >= 260);
+    };
+
+    const renderBothLines = () => {
+      renderRichMotdLine(lineEls[0], lines[0]);
+      renderRichMotdLine(lineEls[1], lines[1]);
+      updateRawOutput();
+      syncToolbarState();
+    };
+
+    const captureSelection = (idx) => {
+      const sel = getSelectionInEditable(lineEls[idx]);
+      if (!sel) return;
+      activeLine = idx;
+      lastSel = { line: idx, start: sel.start, end: sel.end };
+      if (sel.start === sel.end && sel.start > 0 && lines[idx][sel.start - 1]) {
+        const c = lines[idx][sel.start - 1];
+        brush = { color: c.color, bold: c.bold, italic: c.italic, under: c.under, strike: c.strike, obf: c.obf };
+      }
+      syncToolbarState();
+    };
+
+    const applyRangeStyle = (fn) => {
+      const liveSel = getSelectionInEditable(lineEls[activeLine]);
+      const sel = liveSel || lastSel;
+      const idx = sel ? sel.line : activeLine;
+      const arr = lines[idx];
+      if (sel && sel.end > sel.start && sel.start < arr.length) {
+        const s = Math.max(0, sel.start);
+        const e = Math.min(arr.length, sel.end);
+        pushUndo(false);
+        fn(arr.slice(s, e), s, e, arr);
+        renderRichMotdLine(lineEls[idx], arr);
+        lineEls[idx].focus();
+        setSelectionInEditable(lineEls[idx], s, e);
+        lastSel = { line: idx, start: s, end: e };
+        activeLine = idx;
+        updateRawOutput();
+        syncToolbarState();
+        return true;
+      }
+      return false;
+    };
+
+    const setColor = (hex) => {
+      const cleanHex = String(hex || '#aaaaaa').toLowerCase();
+      brush = { ...brush, color: cleanHex };
+      const applied = applyRangeStyle((slice) => {
+        for (const c of slice) c.color = cleanHex;
+      });
+      if (!applied) {
+        syncToolbarState();
+        lineEls[activeLine].focus();
+      }
+    };
+
+    const toggleFmt = (key) => {
+      const applied = applyRangeStyle((slice) => {
+        const allOn = slice.every((c) => Boolean(c[key]));
+        const nextVal = !allOn;
+        for (const c of slice) c[key] = nextVal;
+        brush = { ...brush, [key]: nextVal };
+      });
+      if (!applied) {
+        brush = { ...brush, [key]: !brush[key] };
+        syncToolbarState();
+        lineEls[activeLine].focus();
+      }
+    };
+
+    const applyGradientToSelection = () => {
+      const liveSel = getSelectionInEditable(lineEls[activeLine]);
+      const sel = liveSel || lastSel;
+      const idx = sel ? sel.line : activeLine;
+      const arr = lines[idx];
+      if (!arr.length) return;
+      const hasRange = sel && sel.end > sel.start && sel.start < arr.length;
+      const s = hasRange ? Math.max(0, sel.start) : 0;
+      const e = hasRange ? Math.min(arr.length, sel.end) : arr.length;
+      const nonSpace = [];
+      for (let i = s; i < e; i++) if (arr[i].ch !== ' ') nonSpace.push(i);
+      if (!nonSpace.length) return;
+      pushUndo(false);
+      const h2r = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+      const r2h = (r, g, b) => '#' + [r, g, b].map((x) => Math.round(x).toString(16).padStart(2, '0')).join('');
+      const [r1, g1, b1] = h2r(gradStart.value);
+      const [r2, g2, b2] = h2r(gradEnd.value);
+      nonSpace.forEach((charIdx, k) => {
+        const t = nonSpace.length > 1 ? k / (nonSpace.length - 1) : 0;
+        arr[charIdx].color = r2h(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t);
+      });
+      renderRichMotdLine(lineEls[idx], arr);
+      lineEls[idx].focus();
+      setSelectionInEditable(lineEls[idx], s, e);
+      lastSel = { line: idx, start: s, end: e };
+      activeLine = idx;
+      updateRawOutput();
+      syncToolbarState();
+    };
+
+    const clearFormatting = () => {
+      const applied = applyRangeStyle((slice) => {
+        for (const c of slice) Object.assign(c, DEFAULT_MOTD_STYLE);
+        brush = { ...DEFAULT_MOTD_STYLE };
+      });
+      if (!applied) {
+        const arr = lines[activeLine];
+        if (!arr.length) return;
+        pushUndo(false);
+        for (const c of arr) Object.assign(c, DEFAULT_MOTD_STYLE);
+        brush = { ...DEFAULT_MOTD_STYLE };
+        renderRichMotdLine(lineEls[activeLine], arr);
+        updateRawOutput();
+        syncToolbarState();
+      }
+    };
+
+    const centerActiveLine = () => {
+      const arr = lines[activeLine];
+      if (!arr.length) return;
+      pushUndo(false);
+      // Strip existing leading spaces
+      while (arr.length && arr[0].ch === ' ') arr.shift();
+      const charPx = (ch, bold) => {
+        const narrow = 'il!.,:;|\'[]() ';
+        const med = 'fktI{}*';
+        const w = ch === ' ' ? 4 : narrow.includes(ch) ? 2 : med.includes(ch) ? 4 : 6;
+        return w + (bold ? 1 : 0);
+      };
+      const textPx = arr.reduce((sum, c) => sum + charPx(c.ch, c.bold), 0);
+      const targetPx = 270;
+      const padSpaces = Math.max(0, Math.min(20, Math.floor((targetPx - textPx) / 2 / 4)));
+      const lead = Array.from({ length: padSpaces }, () => ({ ch: ' ', ...DEFAULT_MOTD_STYLE }));
+      lines[activeLine] = [...lead, ...arr].slice(0, MAX_VISIBLE);
+      renderRichMotdLine(lineEls[activeLine], lines[activeLine]);
+      updateRawOutput();
+      syncToolbarState();
+    };
+
+    const doUndo = () => {
+      const prev = undoStack.pop();
+      if (!prev) return;
+      lines[0] = prev.lines[0];
+      lines[1] = prev.lines[1];
+      activeLine = prev.activeLine;
+      lastSel = prev.lastSel;
+      renderBothLines();
+      lineEls[activeLine].focus();
+      setSelectionInEditable(lineEls[activeLine], lastSel.start, lastSel.end);
+      syncUndoBtn();
+    };
+
+    const syncLineFromDom = (idx) => {
+      const elNode = lineEls[idx];
+      const sel = getSelectionInEditable(elNode);
+      const rawText = (elNode.textContent || '').replace(/\r|\n/g, '');
+      const capped = rawText.slice(0, MAX_VISIBLE);
+      const oldChars = lines[idx];
+      const oldText = oldChars.map((c) => c.ch).join('');
+      if (capped === oldText && rawText.length === capped.length) {
+        if (sel) lastSel = { line: idx, start: sel.start, end: sel.end };
+        return;
+      }
+      pushUndo(true);
+      let prefix = 0;
+      while (prefix < oldText.length && prefix < capped.length && oldText[prefix] === capped[prefix]) prefix++;
+      let suffix = 0;
+      while (
+        suffix < oldText.length - prefix &&
+        suffix < capped.length - prefix &&
+        oldText[oldText.length - 1 - suffix] === capped[capped.length - 1 - suffix]
+      ) {
+        suffix++;
+      }
+      const inserted = capped.slice(prefix, capped.length - suffix);
+      const newChars = [
+        ...oldChars.slice(0, prefix),
+        ...Array.from(inserted, (ch) => ({ ch, ...brush })),
+        ...oldChars.slice(oldChars.length - suffix),
+      ];
+      lines[idx] = newChars;
+      renderRichMotdLine(elNode, newChars);
+      const caret = Math.min(capped.length, sel ? sel.end : prefix + inserted.length);
+      setSelectionInEditable(elNode, caret, caret);
+      lastSel = { line: idx, start: caret, end: caret };
+      updateRawOutput();
+      syncToolbarState();
+    };
+
+    lineEls.forEach((le, idx) => {
+      le.addEventListener('focus', () => {
+        activeLine = idx;
+        syncToolbarState();
+      });
+      le.addEventListener('pointerup', () => captureSelection(idx));
+      le.addEventListener('keyup', () => captureSelection(idx));
+      le.addEventListener('compositionstart', () => { isComposing = true; });
+      le.addEventListener('compositionend', () => { isComposing = false; syncLineFromDom(idx); });
+      le.addEventListener('input', () => { if (!isComposing) syncLineFromDom(idx); });
+      le.addEventListener('paste', (e) => {
+        e.preventDefault();
+        const paste = (e.clipboardData && e.clipboardData.getData('text/plain') || '').replace(/[\r\n]+/g, ' ');
+        if (!paste) return;
+        const sel = getSelectionInEditable(le) || { start: lines[idx].length, end: lines[idx].length };
+        pushUndo(false);
+        const room = MAX_VISIBLE - (lines[idx].length - (sel.end - sel.start));
+        const parsed = parseMotdLineToChars(paste).slice(0, Math.max(0, room));
+        const plainPaste = !/[§&][0-9a-fk-or#]/i.test(paste);
+        const toInsert = plainPaste ? parsed.map((c) => ({ ...c, ...brush })) : parsed;
+        lines[idx] = [...lines[idx].slice(0, sel.start), ...toInsert, ...lines[idx].slice(sel.end)];
+        renderRichMotdLine(le, lines[idx]);
+        const nextPos = sel.start + toInsert.length;
+        setSelectionInEditable(le, nextPos, nextPos);
+        lastSel = { line: idx, start: nextPos, end: nextPos };
+        updateRawOutput();
+        syncToolbarState();
+      });
+      le.addEventListener('keydown', (e) => {
+        const mod = e.ctrlKey || e.metaKey;
+        if (mod && e.key.toLowerCase() === 'b') { e.preventDefault(); toggleFmt('bold'); return; }
+        if (mod && e.key.toLowerCase() === 'i') { e.preventDefault(); toggleFmt('italic'); return; }
+        if (mod && e.key.toLowerCase() === 'u') { e.preventDefault(); toggleFmt('under'); return; }
+        if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); doUndo(); return; }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          if (idx === 0) {
+            activeLine = 1;
+            lineEls[1].focus();
+            setSelectionInEditable(lineEls[1], lines[1].length);
+          }
+          return;
+        }
+        if (e.key === 'Backspace' && idx === 1) {
+          const sel = getSelectionInEditable(le);
+          if (sel && sel.start === 0 && sel.end === 0) {
+            e.preventDefault();
+            activeLine = 0;
+            lineEls[0].focus();
+            setSelectionInEditable(lineEls[0], lines[0].length);
+          }
+        }
+      });
+    });
+
+    // Keep toolbar selection badge live during keyboard/mouse selection inside the preview
+    const keepDown = (e) => e.preventDefault();
+
+    // Formatting toolbar (Word/Notion-style segmented buttons)
+    const makeFmtBtn = (key, inner, title) => {
+      const b = el('button', {
+        class: 'motd-fmt-btn',
+        type: 'button',
+        title,
+        'aria-label': title,
+        onMouseDown: keepDown,
+        onClick: () => toggleFmt(key),
+      }, inner);
+      fmtBtns[key] = b;
+      return b;
+    };
+
+    undoBtn = el('button', {
+      class: 'motd-action-chip',
+      type: 'button',
+      title: 'Undo (Ctrl+Z)',
+      disabled: true,
+      onMouseDown: keepDown,
+      onClick: doUndo,
+    }, '↶ Undo');
+
+    const toolbarTop = el('div', { class: 'motd-toolbar-top' },
+      el('div', { class: 'motd-fmt-group', role: 'group', 'aria-label': 'Text formatting' },
+        makeFmtBtn('bold', el('strong', {}, 'B'), 'Bold (Ctrl+B)'),
+        makeFmtBtn('italic', el('em', {}, 'I'), 'Italic (Ctrl+I)'),
+        makeFmtBtn('under', el('span', { style: 'text-decoration:underline' }, 'U'), 'Underline (Ctrl+U)'),
+        makeFmtBtn('strike', el('span', { style: 'text-decoration:line-through' }, 'S'), 'Strikethrough'),
+        makeFmtBtn('obf', el('span', { class: 'mono', style: 'font-size:0.74rem' }, '§k'), 'Obfuscated / scrambled')
+      ),
+      el('div', { class: 'motd-toolbar-actions' },
+        el('button', { class: 'motd-action-chip', type: 'button', title: 'Center active line', onMouseDown: keepDown, onClick: centerActiveLine }, '↔ Center'),
+        el('button', { class: 'motd-action-chip', type: 'button', title: 'Clear formatting on selection or line', onMouseDown: keepDown, onClick: clearFormatting }, 'Clear format'),
+        undoBtn
+      ),
+      selectionHint
     );
 
-    const mockIconWrap = el('div', { class: 'mc-srv-icon' });
-    const mockIconImg = el('img', { src: scopePath(`/api/assets/server-icon?v=${Date.now()}`), alt: '' });
-    mockIconImg.addEventListener('error', () => { mockIconWrap.innerHTML = DEFAULT_GRASS_ICON_SVG; }, { once: true });
-    mockIconWrap.append(mockIconImg);
-    const mockCard = el('div', { class: 'srv-card motd-mock-card' },
-      el('div', { class: 'mc-srv-row' },
-        mockIconWrap,
-        el('div', { class: 'mc-srv-body' },
+    // Palette row: 16 authentic Minecraft swatches + sleek custom hex picker
+    const swatches = el('div', { class: 'motd-swatches-v2', role: 'group', 'aria-label': 'Minecraft colors' });
+    for (const [code, hex, name] of MC_COLOR_META) {
+      const b = el('button', {
+        class: 'motd-swatch-v2',
+        type: 'button',
+        title: `${name} (§${code})`,
+        'aria-label': `${name} color`,
+        style: `background:${hex}`,
+        onMouseDown: keepDown,
+        onClick: () => setColor(hex),
+      });
+      swatchBtns.set(hex.toLowerCase(), b);
+      swatches.append(b);
+    }
+
+    customColorInp.addEventListener('input', () => setColor(customColorInp.value));
+    const customPickerPill = el('label', { class: 'motd-custom-pill', title: 'Pick any custom hex color (requires Paper/plugin)' },
+      customColorInp,
+      customSwatchDot,
+      customHexLabel
+    );
+
+    // Gradient Studio
+    const gradPresets = [
+      ['#34d399', '#38bdf8', 'Emerald → Sky'],
+      ['#fbbf24', '#fb7185', 'Sunset'],
+      ['#a78bfa', '#ec4899', 'Amethyst'],
+      ['#f97316', '#facc15', 'Solar'],
+      ['#60a5fa', '#c084fc', 'Aurora'],
+    ];
+    const gradStudio = el('div', { class: 'motd-grad-studio' },
+      el('div', { class: 'motd-grad-controls' },
+        el('span', { class: 'motd-section-label' }, 'Gradient'),
+        el('div', { class: 'motd-grad-pickers' },
+          gradStart,
+          gradBar,
+          gradEnd
+        ),
+        el('div', { class: 'motd-grad-chips' },
+          ...gradPresets.map(([c1, c2, lbl]) => el('button', {
+            class: 'motd-grad-chip',
+            type: 'button',
+            title: lbl,
+            'aria-label': `${lbl} gradient`,
+            style: `background:linear-gradient(90deg, ${c1}, ${c2})`,
+            onMouseDown: keepDown,
+            onClick: () => {
+              gradStart.value = c1;
+              gradEnd.value = c2;
+              syncGradBar();
+              applyGradientToSelection();
+            },
+          }))
+        ),
+        btn('Apply Gradient', 'btn btn-secondary btn-sm motd-grad-apply', {
+          onMouseDown: keepDown,
+          onClick: applyGradientToSelection,
+        })
+      )
+    );
+
+    // Visual server-list style presets
+    const presets = [
+      { label: 'Skyblock', l1: '§b§lMinecraft Skyblock', l2: '§7Custom islands · §aPlay now!' },
+      { label: 'Survival SMP', l1: '§a§lSurvival SMP §7— §fSeason 1', l2: '§7Explore, build & trade with friends' },
+      { label: 'Clean Minimal', l1: '§f§lObsidian Realm', l2: '§8[§aOnline§8] §7Vanilla+ · Whitelisted' },
+      { label: 'Cozy Modded', l1: '§6§l✦ §eCozy Modded §6§l✦', l2: '§bFabric §7· §fQuests & exploration' },
+      { label: 'Maintenance', l1: '§e§lScheduled Maintenance', l2: '§7Updating mods — back online soon!' },
+    ];
+    const presetRow = el('div', { class: 'motd-presets-grid' },
+      ...presets.map((p) => el('button', {
+        class: 'motd-preset-card',
+        type: 'button',
+        onMouseDown: keepDown,
+        onClick: () => {
+          pushUndo(false);
+          lines[0] = parseMotdLineToChars(p.l1).slice(0, MAX_VISIBLE);
+          lines[1] = parseMotdLineToChars(p.l2).slice(0, MAX_VISIBLE);
+          lastSel = { line: 0, start: lines[0].length, end: lines[0].length };
+          renderBothLines();
+        },
+      },
+        el('div', { class: 'motd-preset-preview' }, renderMcMotd(`${p.l1}\n${p.l2}`)),
+        el('span', { class: 'motd-preset-name' }, p.label)
+      ))
+    );
+
+    // Authentic Minecraft Java Edition Multiplayer Server List Hero Canvas
+    const rec = activeServerRecord();
+    const displayName = (rec && (rec.displayName || rec.defaultName)) || state.activeServerId || 'Minecraft Server';
+    const srv = state.status && state.status.server;
+    const isOnline = Boolean(srv && srv.state === 'running');
+    const mockIconWrap = el('span', { class: 'mc-srv-icon motd-client-icon' });
+    const loadMockIcon = () => {
+      const img = el('img', { src: scopePath(`/api/assets/server-icon?v=${state.serverIconVersion || Date.now()}`), alt: '', draggable: 'false' });
+      img.addEventListener('error', () => { mockIconWrap.innerHTML = DEFAULT_GRASS_ICON_SVG; }, { once: true });
+      mockIconWrap.replaceChildren(img);
+    };
+    loadMockIcon();
+
+    const changeIconBtn = btn('Change Icon', 'btn btn-secondary btn-sm', {
+      icon: 'upload',
+      onClick: () => openServerIconEditor({ onUpdated: loadMockIcon }),
+    });
+    const mockIconBtn = el('button', {
+      class: 'ov-mc-icon-btn',
+      type: 'button',
+      title: 'Change server icon (64×64)',
+      'aria-label': 'Change server icon',
+      onClick: () => openServerIconEditor({ onUpdated: loadMockIcon }),
+    }, mockIconWrap, el('span', { class: 'ov-mc-icon-hint', 'aria-hidden': 'true' }, 'Icon'));
+
+    const mockPing = renderMcPingBars(
+      rec && rec.mc && rec.mc.online ? rec.mc : (isOnline ? { online: true } : null),
+      isOnline
+    );
+
+    const clientPreviewFrame = el('div', { class: 'motd-client-frame motd-client-editable' },
+      el('div', { class: 'motd-client-bar' },
+        el('div', { class: 'motd-client-bar-left' },
+          el('span', { class: 'motd-live-dot', 'aria-hidden': 'true' }),
+          el('span', { class: 'motd-client-label' }, 'Click any line below to type · highlight text to style')
+        ),
+        changeIconBtn
+      ),
+      el('div', { class: 'motd-client-row' },
+        mockIconBtn,
+        el('div', { class: 'mc-srv-body motd-client-body' },
           el('div', { class: 'mc-srv-head' },
-            el('span', { class: 'srv-card-name' }, state.activeServerId || 'Minecraft Server'),
-            el('span', { class: 'mc-srv-players' }, `${(state.players || []).length}/${state.maxPlayers || 20}`)
+            el('span', { class: 'motd-client-name' }, displayName),
+            el('span', { class: 'mc-srv-right' },
+              el('span', { class: 'mc-srv-players' }, `${(state.players || []).length}/${state.maxPlayers || 20}`),
+              mockPing
+            )
           ),
-          previewMotd
+          el('div', { class: 'motd-rich-surface' }, lineEls[0], lineEls[1])
         )
       )
     );
 
-    const body = el('div', { class: 'stack-sm' },
-      mockCard,
-      swatches,
-      fmtBar,
-      textarea,
-      el('p', { class: 'inline-hint', style: 'margin:0' }, 'Use § codes or toolbar buttons. Enter starts line 2.')
+    const rawDetails = el('details', { class: 'motd-raw-details' },
+      el('summary', {},
+        el('span', {}, 'Advanced · Raw Minecraft code'),
+        rawLenBadge
+      ),
+      el('div', { class: 'motd-raw-details-body' },
+        el('div', { class: 'motd-raw-wrap' },
+          rawBadge,
+          el('button', {
+            class: 'icon-btn ov-copy-btn',
+            type: 'button',
+            style: 'margin-left:auto;flex:0 0 auto',
+            title: 'Copy raw MOTD string',
+            'aria-label': 'Copy raw MOTD string',
+            html: iconHtml('copy'),
+            onClick: () => copyText(getCombined().replace(/\n/g, '\\n')),
+          })
+        ),
+        el('p', { class: 'inline-hint', style: 'margin:6px 0 0' }, 'Classic §0–§f colors work on every Minecraft server. Custom hex & gradients require Paper or a MOTD plugin.')
+      )
     );
-    updatePreview();
+
+    const body = el('div', { class: 'motd-studio' },
+      clientPreviewFrame,
+      el('div', { class: 'motd-toolbar-card' },
+        toolbarTop,
+        el('div', { class: 'motd-palette-row' }, swatches, customPickerPill),
+        gradStudio
+      ),
+      el('div', { class: 'motd-presets-section' },
+        el('span', { class: 'motd-section-label' }, 'Quick styles'),
+        presetRow
+      ),
+      rawDetails
+    );
+    renderBothLines();
 
     openModal({
-      title: 'MOTD Editor',
-      subtitle: 'Rich Minecraft colors & formatting with live server-list preview',
+      title: 'MOTD & Server Icon Editor',
+      subtitle: opts.subtitle || 'Select text directly inside the preview to color, bold, or apply gradients',
+      wide: true,
       body,
       actions: [
         { label: 'Cancel', class: 'btn btn-ghost' },
         {
-          label: 'Apply MOTD',
+          label: opts.saveLabel || 'Apply MOTD',
           class: 'btn btn-primary',
           icon: 'check',
           onClick: async () => {
-            const val = textarea.value.replace(/\r?\n/g, '\\n');
+            const val = getCombined();
+            if (val.length > 300) {
+              throw new Error('MOTD exceeds the 300-character server.properties limit — shorten text or use fewer hex gradient characters.');
+            }
             if (typeof onSave === 'function') await onSave(val);
+            updateFloatingSaveBar();
           },
         },
       ],
     });
+    setTimeout(() => {
+      if (lineEls[0].isConnected) {
+        lineEls[0].focus();
+        setSelectionInEditable(lineEls[0], lines[0].length);
+      }
+    }, 40);
   }
 
   function renderConfig() {
@@ -3051,6 +4457,45 @@
     const filter = state.cfgFilter.trim().toLowerCase();
     const cat = state.cfgCategory || 'all';
     grid.replaceChildren();
+    // Always prepend sleek Wake-on-Connect Sleep Proxy card when viewing all / network
+    if (!filter && (cat === 'all' || cat === 'network')) {
+      const sleepBox = el('div', { class: 'cfg-item cfg-item-wide sleep-cfg-card' },
+        el('div', { class: 'cfg-item-head' },
+          el('div', { class: 'cfg-label-wrap' },
+            el('span', { class: 'cfg-label' }, 'Wake-on-Connect & Idle Auto-Stop'),
+            el('span', { class: 'badge badge-info cfg-mini-badge', id: 'sleep-status-badge' }, 'Loading…')
+          ),
+          btn('Save sleep rules', 'btn btn-secondary btn-sm', { id: 'sleep-save-btn', onClick: async () => {
+            const enabled = Boolean($('#sleep-enabled-cb')?.checked);
+            const idleStopMinutes = Number($('#sleep-idle-min')?.value) || 0;
+            const whitelistOnly = Boolean($('#sleep-wl-cb')?.checked);
+            const motd = String($('#sleep-motd-in')?.value || '');
+            const res = await api('PUT', '/api/sleep', { enabled, idleStopMinutes, whitelistOnly, motd });
+            const b = $('#sleep-status-badge');
+            if (b) b.textContent = res.active ? 'Listening' : (res.enabled ? 'Armed' : 'Off');
+            toast('Wake-on-Connect settings saved', 'success');
+          } })
+        ),
+        el('div', { class: 'sleep-cfg-row' },
+          el('label', { class: 'check-inline' }, el('input', { type: 'checkbox', id: 'sleep-enabled-cb' }), el('span', {}, 'Listen while stopped & auto-wake on join')),
+          el('label', { class: 'check-inline' }, el('input', { type: 'checkbox', id: 'sleep-wl-cb' }), el('span', {}, 'Whitelist/OP only wake')),
+          el('label', { class: 'sleep-idle-field' }, el('span', {}, 'Auto-stop if empty (min, 0=off)'), el('input', { class: 'input input-sm', id: 'sleep-idle-min', type: 'number', min: '0', max: '1440', value: '0', style: 'width:76px' }))
+        ),
+        el('label', { class: 'field', style: 'margin-top:8px' },
+          el('span', { style: 'font-size:0.74rem;color:var(--text-2)' }, 'Custom sleeping MOTD (uses server-icon.png automatically, supports § color codes)'),
+          el('textarea', { class: 'input input-sm', id: 'sleep-motd-in', rows: '2', maxlength: '240', placeholder: '§e💤 Server is sleeping\n§7Join to wake it up!', style: 'resize:vertical;font-family:var(--mono);font-size:0.76rem' })
+        )
+      );
+      grid.append(sleepBox);
+      api('GET', '/api/sleep').then((s) => {
+        if (!sleepBox.isConnected) return;
+        const cb = $('#sleep-enabled-cb'); if (cb) cb.checked = Boolean(s.enabled);
+        const wl = $('#sleep-wl-cb'); if (wl) wl.checked = Boolean(s.whitelistOnly);
+        const mi = $('#sleep-idle-min'); if (mi) mi.value = String(s.idleStopMinutes || 0);
+        const mo = $('#sleep-motd-in'); if (mo && s.motd) mo.value = s.motd;
+        const b = $('#sleep-status-badge'); if (b) b.textContent = s.active ? 'Listening' : (s.enabled ? 'Armed' : 'Off');
+      }).catch(() => {});
+    }
     let shown = 0;
     for (const field of state.config.fields || []) {
       const key = field.key;
@@ -3078,8 +4523,9 @@
     if (catSel) catSel.classList.toggle('hidden', !guided);
     if (state.cfgTab === 'raw' && state.config) {
       const raw = $('#cfg-raw');
-      if (raw) raw.value = state.config.raw || '';
+      if (raw && raw.value === (state.config.raw || '')) raw.value = state.config.raw || '';
     }
+    updateFloatingSaveBar();
   }
 
   function updateCfgRestartNote() {
@@ -3112,6 +4558,7 @@
         maxPlayers: Number(nextProps['max-players']) || 20,
         serverPort: Number(nextProps['server-port']) || 25565,
         'white-list': nextProps['white-list'],
+        motd: nextProps.motd != null ? String(nextProps.motd) : '',
       };
       state.maxPlayers = state.settingsSummary.maxPlayers;
       renderConfig();
@@ -3119,8 +4566,11 @@
       renderHero();
       renderOverviewPlayers();
       toast(res.restartRequired ? 'Settings saved. Restart the server to apply them.' : 'Settings saved.', 'success', 5000);
+      updateFloatingSaveBar();
+      return true;
     } catch (err) {
       reportError(err, 'Could not save settings');
+      return false;
     } finally {
       if (btnEl) btnEl.disabled = false;
     }
@@ -3130,17 +4580,23 @@
   // Players
   // ---------------------------------------------------------------------------
   async function loadPlayers() {
+    const swSeq = state.switchSeq;
     try {
       state.lastPlayersLoadAt = Date.now();
       const data = await api('GET', '/api/players');
+      if (swSeq !== state.switchSeq) return;
       state.playersData = data;
       if (Array.isArray(data.online)) state.players = data.online;
       if (Number(data.maxPlayers)) state.maxPlayers = Number(data.maxPlayers);
+      if (typeof data.whitelistEnabled === 'boolean') {
+        if (!state.settingsSummary) state.settingsSummary = {};
+        state.settingsSummary['white-list'] = data.whitelistEnabled ? 'true' : 'false';
+      }
       renderOverviewPlayers();
       renderHero();
       renderPlayersView();
     } catch (err) {
-      if (err.status !== 401) console.warn('[panel] players refresh failed:', err.message);
+      if (swSeq === state.switchSeq && err.status !== 401) console.warn('[panel] players refresh failed:', err.message);
     }
   }
 
@@ -3152,10 +4608,17 @@
       box.append(el('div', { class: 'muted-empty' }, emptyText));
       return;
     }
+    const dirPlayers = (state.playersData && Array.isArray(state.playersData.players)) ? state.playersData.players : [];
+    const byName = new Map();
+    for (const p of dirPlayers) {
+      if (p && p.name) byName.set(String(p.name).toLowerCase(), p);
+    }
     for (const entry of list) {
       const name = String(entry.name || '');
+      const known = byName.get(name.toLowerCase());
+      const skinObj = { name, uuid: entry.uuid || (known && known.uuid) || null };
       const main = el('div', { class: 'player-row-main' },
-        avatar(name, 'sm'),
+        playerSkin(skinObj, 'sm'),
         el('span', { class: 'player-name', title: entry.reason ? `Reason: ${entry.reason}` : name }, name)
       );
       const actions = el('div', { class: 'player-row-actions' }, ...actionsBuilder(entry));
@@ -3197,8 +4660,10 @@
       const res = await api('POST', '/api/players/action', body);
       toast(`Sent: /${res && res.command ? res.command : action}`, 'success', 3200);
       setTimeout(() => { loadPlayers().catch(() => {}); }, 900);
+      return true;
     } catch (err) {
       reportError(err, 'Player action failed');
+      return false;
     }
   }
 
@@ -3287,7 +4752,7 @@
       alt: '',
       loading: 'lazy',
       draggable: 'false',
-      style: 'width:13px;height:13px;image-rendering:pixelated;display:block',
+      class: 'mc-hud-img',
     });
     img.addEventListener('error', () => { img.remove(); wrap.innerHTML = fallbackSvg; }, { once: true });
     wrap.append(img);
@@ -3337,7 +4802,7 @@
     }
     const wrap = el('span', { class: 'mc-ping-bars', title: label });
     const img = el('img', {
-      src: `/api/assets/hud?sprite=${encodeURIComponent(sprite)}`,
+      src: scopePath(`/api/assets/hud?sprite=${encodeURIComponent(sprite)}`),
       alt: label,
       draggable: 'false',
       style: 'width:16px;height:12px;image-rendering:pixelated;display:block',
@@ -3413,8 +4878,7 @@
       }
       const statusDot = el('span', { class: `status-dot ${p.online ? 'state-running' : 'state-stopped'}`, title: p.online ? 'Online' : 'Offline' });
       const roleBadges = el('div', { class: 'player-card-badges' });
-      if (p.op) roleBadges.append(el('span', { class: 'badge badge-warn' }, `OP ${p.opLevel || 4}`));
-      if (p.whitelisted) roleBadges.append(el('span', { class: 'badge badge-success' }, 'Whitelisted'));
+      if (p.op) roleBadges.append(el('span', { class: 'badge badge-warn' }, 'OP'));
       if (p.banned) roleBadges.append(el('span', { class: 'badge badge-danger' }, 'Banned'));
       if (p.hasData && p.gamemode) roleBadges.append(el('span', { class: 'badge badge-muted' }, p.gamemode.name));
 
@@ -3575,7 +5039,7 @@
     for (let i = 0; i < totalIcons; i++) {
       const rem = displayHp - i * 2;
       const k = rem >= 1.5 ? 'full' : rem >= 0.5 ? 'half' : 'empty';
-      hearts.append(el('span', { class: 'mc-pip', html: mcHeartSvg(k) }));
+      hearts.append(mcHudSpriteEl(`heart_${k}`, mcHeartSvg(k)));
     }
     const goldCount = Math.min(5, Math.ceil(abs / 2));
     for (let i = 0; i < goldCount; i++) hearts.append(el('span', { class: 'mc-pip gold', html: mcHeartSvg('gold') }));
@@ -3585,7 +5049,7 @@
     for (let i = 0; i < 10; i++) {
       const rem = food - i * 2;
       const k = rem >= 2 ? 'full' : rem === 1 ? 'half' : 'empty';
-      hunger.append(el('span', { class: 'mc-pip', html: mcFoodSvg(k) }));
+      hunger.append(mcHudSpriteEl(`food_${k}`, mcFoodSvg(k)));
     }
     hunger.append(el('span', { class: 'mc-vital-num' }, `${food}/20`));
 
@@ -3737,13 +5201,26 @@
     const eq = (detail.inventory && detail.inventory.equipment) || {};
     const selectedSlot = Number(detail.inventory && detail.inventory.selectedSlot) || 0;
 
-    // Authentic Minecraft Java Survival Inventory arrangement:
-    // Top: [Armor col] [Player preview box] [Offhand at bottom-right of preview] [2x2 Crafting -> Output]
+    // Inventory: [Armor col] [Player preview + offhand] [Compact live summary] (no dead 2x2 crafting grid!)
+    const ARMOR_SIL = {
+      head: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M3 5h10v6h-2V8H5v3H3V5Z"/></svg>',
+      chest: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M2 3h4l1 2h2l1-2h4v4h-2v7H4V7H2V3Z"/></svg>',
+      legs: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M3 2h10v5h-1v7H9V8H7v6H4V7H3V2Z"/></svg>',
+      feet: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M2 6h4v5h1v3H1v-3h1V6Zm8 0h4v5h1v3H9v-3h1V6Z"/></svg>',
+      offhand: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M3 2h10v7l-5 5-5-5V2Z"/></svg>',
+    };
+    const armorSlot = (it, label, type, silKey) => {
+      const s = renderMcSlot(it, { label, emptyType: type });
+      if (!it && !s.querySelector('.mc-slot-icon')) {
+        s.append(el('span', { class: 'mc-slot-ghost mc-slot-silhouette', html: ARMOR_SIL[silKey] }));
+      }
+      return s;
+    };
     const armorCol = el('div', { class: 'mc-armor-col' },
-      renderMcSlot(eq.head || bySlot.get(103), { label: 'Helmet', emptyType: 'armor', placeholder: 'H' }),
-      renderMcSlot(eq.chest || bySlot.get(102), { label: 'Chestplate', emptyType: 'armor', placeholder: 'C' }),
-      renderMcSlot(eq.legs || bySlot.get(101), { label: 'Leggings', emptyType: 'armor', placeholder: 'L' }),
-      renderMcSlot(eq.feet || bySlot.get(100), { label: 'Boots', emptyType: 'armor', placeholder: 'B' })
+      armorSlot(eq.head || bySlot.get(103), 'Helmet', 'armor', 'head'),
+      armorSlot(eq.chest || bySlot.get(102), 'Chestplate', 'armor', 'chest'),
+      armorSlot(eq.legs || bySlot.get(101), 'Leggings', 'armor', 'legs'),
+      armorSlot(eq.feet || bySlot.get(100), 'Boots', 'armor', 'feet')
     );
     const previewWrap = el('div', { class: 'mc-portrait-wrap' },
       el('div', { class: 'mc-player-preview' },
@@ -3751,23 +5228,18 @@
         el('span', { class: 'mc-preview-dim' }, dimLabel(detail.dimension))
       ),
       el('div', { class: 'mc-offhand-anchor' },
-        renderMcSlot(eq.offhand || bySlot.get(-106), { label: 'Offhand', emptyType: 'offhand', placeholder: 'S' })
+        armorSlot(eq.offhand || bySlot.get(-106), 'Offhand', 'offhand', 'offhand')
       )
     );
-    const craftingBlock = el('div', { class: 'mc-crafting-block' },
-      el('span', { class: 'mc-gui-label mc-craft-label' }, 'Crafting'),
-      el('div', { class: 'mc-craft-row' },
-        el('div', { class: 'mc-craft-2x2' },
-          renderMcSlot(null, { label: 'Crafting slot 1' }),
-          renderMcSlot(null, { label: 'Crafting slot 2' }),
-          renderMcSlot(null, { label: 'Crafting slot 3' }),
-          renderMcSlot(null, { label: 'Crafting slot 4' })
-        ),
-        el('span', { class: 'mc-craft-arrow', 'aria-hidden': 'true' }, '➔'),
-        renderMcSlot(null, { label: 'Crafting result' })
-      )
+    const invSummary = el('div', { class: 'mc-inv-summary' },
+      el('div', { class: 'mc-inv-stat' }, el('span', {}, 'Position'),
+        el('strong', { class: 'mono' }, detail.position ? `${fmtCoord(detail.position.x)}, ${fmtCoord(detail.position.y)}, ${fmtCoord(detail.position.z)}` : '—')),
+      el('div', { class: 'mc-inv-stat' }, el('span', {}, 'Armor'),
+        el('strong', {}, `${[eq.head || bySlot.get(103), eq.chest || bySlot.get(102), eq.legs || bySlot.get(101), eq.feet || bySlot.get(100)].filter(Boolean).length} / 4 equipped`)),
+      el('div', { class: 'mc-inv-stat' }, el('span', {}, 'Selected'),
+        el('strong', {}, `Hotbar slot ${selectedSlot + 1}`))
     );
-    const upper = el('div', { class: 'mc-inv-top-exact' }, armorCol, previewWrap, craftingBlock);
+    const upper = el('div', { class: 'mc-inv-top-exact' }, armorCol, previewWrap, invSummary);
 
     const mainGrid = el('div', { class: 'mc-grid-9' });
     for (let s = 9; s <= 35; s++) {
@@ -3867,7 +5339,105 @@
       let activeTab = knownTabs[0].id;
       const tabBar = el('div', { class: 'mc-adv-tabs', role: 'tablist' });
       const frameHead = el('div', { class: 'mc-adv-frame-head' });
-      const viewport = el('div', { class: 'mc-adv-viewport' });
+      const viewport = el('div', { class: 'mc-adv-viewport', tabindex: '0', 'aria-label': 'Advancements tree — drag to pan' });
+
+      // Pan state shared across renders of the fixed viewport
+      let panX = 0;
+      let panY = 0;
+      let canvasW = 600;
+      let canvasH = 400;
+      let currentCanvas = null;
+      let isDragging = false;
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let dragOrigX = 0;
+      let dragOrigY = 0;
+      let dragMoved = false;
+      let suppressClickUntil = 0;
+
+      const clampPan = (x, y) => {
+        const vw = viewport.clientWidth || 640;
+        const vh = viewport.clientHeight || 390;
+        const margin = 48;
+        let nextX = x;
+        let nextY = y;
+        if (canvasW <= vw) {
+          nextX = Math.max(-margin, Math.min(vw - canvasW + margin, x));
+        } else {
+          nextX = Math.max(vw - canvasW - margin, Math.min(margin, x));
+        }
+        if (canvasH <= vh) {
+          nextY = Math.max(-margin, Math.min(vh - canvasH + margin, y));
+        } else {
+          nextY = Math.max(vh - canvasH - margin, Math.min(margin, y));
+        }
+        return [Math.round(nextX), Math.round(nextY)];
+      };
+
+      const applyPan = (x, y, clamp = true) => {
+        const [nx, ny] = clamp ? clampPan(x, y) : [Math.round(x), Math.round(y)];
+        panX = nx;
+        panY = ny;
+        if (currentCanvas) {
+          currentCanvas.style.transform = `translate3d(${panX}px, ${panY}px, 0)`;
+        }
+        viewport.style.backgroundPosition = `0 0, ${panX}px ${panY}px`;
+      };
+
+      const resetView = () => {
+        const vw = viewport.clientWidth || 640;
+        const vh = viewport.clientHeight || 390;
+        const initX = canvasW < vw ? Math.round((vw - canvasW) / 2) : 18;
+        const initY = canvasH < vh ? Math.round((vh - canvasH) / 2) : 18;
+        applyPan(initX, initY, false);
+      };
+
+      const ensureNodeVisible = (left, top, size = 42) => {
+        const vw = viewport.clientWidth || 640;
+        const vh = viewport.clientHeight || 390;
+        const pad = 28;
+        let nx = panX;
+        let ny = panY;
+        if (left + nx < pad) nx = pad - left;
+        else if (left + size + nx > vw - pad) nx = vw - pad - (left + size);
+        if (top + ny < pad) ny = pad - top;
+        else if (top + size + ny > vh - pad) ny = vh - pad - (top + size);
+        if (nx !== panX || ny !== panY) applyPan(nx, ny, true);
+      };
+
+      viewport.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        isDragging = true;
+        dragMoved = false;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        dragOrigX = panX;
+        dragOrigY = panY;
+        viewport.classList.add('is-dragging');
+        try { viewport.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      });
+      viewport.addEventListener('pointermove', (e) => {
+        if (!isDragging) return;
+        const dx = e.clientX - dragStartX;
+        const dy = e.clientY - dragStartY;
+        if (!dragMoved && Math.hypot(dx, dy) > 5) {
+          dragMoved = true;
+          hideMcTooltip();
+        }
+        if (dragMoved) {
+          e.preventDefault();
+          applyPan(dragOrigX + dx, dragOrigY + dy, true);
+        }
+      });
+      const endDrag = (e) => {
+        if (!isDragging) return;
+        isDragging = false;
+        viewport.classList.remove('is-dragging');
+        if (dragMoved) suppressClickUntil = Date.now() + 180;
+        try { viewport.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      };
+      viewport.addEventListener('pointerup', endDrag);
+      viewport.addEventListener('pointercancel', endDrag);
 
       const drawTab = () => {
         hideMcTooltip();
@@ -3917,15 +5487,24 @@
 
         const tabDone = nodesToRender.filter((n) => n.done).length;
         const tabTotal = nodesToRender.length;
+        const resetBtn = btn('Reset view', 'btn btn-ghost btn-sm mc-adv-reset-btn', {
+          icon: 'refresh',
+          title: 'Re-center advancement tree',
+          onClick: resetView,
+        });
         frameHead.replaceChildren(
           el('strong', {}, tabDef.label),
           el('span', { class: 'mc-adv-tab-stat' }, `${tabDone} / ${tabTotal} completed`),
-          useDyn ? el('span', { class: 'mc-adv-recipe-chip' }, `Live · ${dyn.sources?.mods || 0} mods`) : (adv.recipesTotal ? el('span', { class: 'mc-adv-recipe-chip' }, `${adv.recipesDone} recipes`) : null)
+          el('span', { class: 'mc-adv-controls' },
+            el('span', { class: 'mc-adv-drag-hint' }, 'Drag to pan'),
+            resetBtn
+          )
         );
 
-        const width = Math.ceil(PAD_X * 2 + (maxCol + 1) * STEP_X);
-        const height = Math.ceil(PAD_Y * 2 + (maxRow + 1) * STEP_Y);
-        const canvas = el('div', { class: 'mc-adv-canvas', style: `width:${width}px;height:${height}px;` });
+        canvasW = Math.ceil(PAD_X * 2 + (maxCol + 1) * STEP_X);
+        canvasH = Math.ceil(PAD_Y * 2 + (maxRow + 1) * STEP_Y);
+        const canvas = el('div', { class: 'mc-adv-canvas', style: `width:${canvasW}px;height:${canvasH}px;` });
+        currentCanvas = canvas;
 
         const svgParts = [];
         for (const n of nodesToRender) {
@@ -3942,7 +5521,7 @@
           svgParts.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="miter"/>`);
         }
         if (svgParts.length) {
-          canvas.append(el('div', { class: 'mc-adv-lines', html: `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${svgParts.join('')}</svg>` }));
+          canvas.append(el('div', { class: 'mc-adv-lines', html: `<svg viewBox="0 0 ${canvasW} ${canvasH}" width="${canvasW}" height="${canvasH}">${svgParts.join('')}</svg>` }));
         }
 
         for (const n of nodesToRender) {
@@ -3955,14 +5534,23 @@
             tabindex: '0',
             'aria-label': `${n.title} (${n.done ? 'Completed' : 'Incomplete'})`,
           }, iconEl);
-          nodeEl.addEventListener('mouseenter', () => showAdvTooltip(n, nodeEl));
+          nodeEl.addEventListener('mouseenter', () => { if (!isDragging) showAdvTooltip(n, nodeEl); });
           nodeEl.addEventListener('mouseleave', hideMcTooltip);
-          nodeEl.addEventListener('focus', () => showAdvTooltip(n, nodeEl));
+          nodeEl.addEventListener('focus', () => {
+            ensureNodeVisible(left, top, NODE_SIZE);
+            showAdvTooltip(n, nodeEl);
+          });
           nodeEl.addEventListener('blur', hideMcTooltip);
-          nodeEl.addEventListener('click', (e) => { e.stopPropagation(); showAdvTooltip(n, nodeEl); });
+          nodeEl.addEventListener('click', (e) => {
+            if (Date.now() < suppressClickUntil) return;
+            e.stopPropagation();
+            showAdvTooltip(n, nodeEl);
+          });
           canvas.append(nodeEl);
         }
         viewport.append(canvas);
+        resetView();
+        requestAnimationFrame(() => { if (canvas.isConnected && viewport.clientWidth > 0) resetView(); });
       };
 
       for (const t of knownTabs) {
@@ -3979,20 +5567,8 @@
         tabBar.append(b);
       }
 
-      // Compute exact visible advancement counts across all tree tabs (excludes hidden recipe/trigger entries!)
-      let totalVisible = 0;
-      let totalDone = 0;
-      for (const [id, meta] of Object.entries(nodesSource)) {
-        totalVisible++;
-        const e = byId.get(id) || byId.get(meta.shortId);
-        if (e && e.done) totalDone++;
-      }
       const frame = el('div', { class: 'mc-adv-window' }, frameHead, viewport);
-      const summary = el('div', { class: 'mc-inv-footer' },
-        el('span', {}, `Total: ${totalDone} / ${totalVisible} completed`),
-        el('span', {}, useDyn ? 'Auto-extracted from server & mod JARs' : 'Loading live tree…')
-      );
-      box.append(tabBar, frame, summary);
+      box.append(tabBar, frame);
       drawTab();
     };
 
@@ -4145,8 +5721,8 @@
     hideMcTooltip();
     const h3 = modal.root.querySelector('.modal-head h3');
     const sub = modal.root.querySelector('.modal-head p');
-    if (h3) h3.textContent = detail.name || 'Unknown player';
-    if (sub) sub.textContent = `${detail.uuid}${detail.online ? ' · Online' : ' · Offline'}${detail.hasData ? '' : ' · No data yet'}`;
+    if (h3) h3.textContent = 'Player Inspector';
+    if (sub) sub.textContent = detail.uuid || '';
     const body = modal.body;
     body.replaceChildren();
     const wrap = el('div', { class: 'player-detail' });
@@ -4164,10 +5740,9 @@
       el('div', { class: 'pd-hero-name' },
         el('strong', {}, detail.name || 'Unknown player'),
         el('span', { class: `badge ${detail.online ? 'badge-success' : 'badge-muted'}` }, detail.online ? 'Online' : 'Offline'),
-        detail.hasData && detail.gamemode ? el('span', { class: 'badge badge-info' }, prettyMcId(detail.gamemode.name)) : null,
-        detail.dataVersion ? el('span', { class: 'badge badge-muted' }, `Data v${detail.dataVersion}`) : null
+        detail.hasData && detail.gamemode ? el('span', { class: 'badge badge-info' }, prettyMcId(detail.gamemode.name)) : null
       ),
-      el('div', { class: 'pd-hero-sub' }, `${detail.world ? `World ${detail.world}` : 'World'}${detail.lastSeen ? ` · Last seen ${fmtDate(detail.lastSeen)} ${fmtTime(detail.lastSeen)}` : ''}`),
+      el('div', { class: 'pd-hero-sub' }, `${detail.world && detail.world !== 'world' ? `${detail.world} · ` : ''}${detail.lastSeen ? `Last seen ${fmtDateTime(detail.lastSeen)}` : (detail.online ? 'In game' : 'Offline')}`),
       detail.hasData ? buildMcVitalsBars(detail) : null
     );
     wrap.append(el('div', { class: 'pd-hero mc' }, playerSkin(detail, 'lg'), heroMain));
@@ -4268,80 +5843,134 @@
         el('div', {}, el('strong', {}, !alive ? 'Server is offline' : 'Player name unavailable'), el('p', {}, !alive ? 'Start the server to use live controls (Heal, Hurt, Feed, Give, XP, Teleport). You can still edit saved data in the Offline NBT tab.' : 'A player name is required to run live commands.'))
       ));
     }
-    const quickGrid = el('div', { class: 'mc-action-grid' });
-    const qCard = (iconTxt, title, subTxt, cls, action, extra = {}) => {
+    const curGm = detail.gamemode?.name || 'survival';
+    const qCard = (iconMarkup, title, subTxt, cls, action, extra = {}) => {
       const b = el('button', { class: `mc-action-btn ${cls}`, type: 'button', disabled: !canCommand },
-        el('span', { class: 'mc-action-icon' }, iconTxt),
+        el('span', { class: 'mc-action-icon', html: iconMarkup }),
         el('div', { class: 'mc-action-text' }, el('strong', {}, title), el('span', {}, subTxt))
       );
-      b.addEventListener('click', () => runPlayerCommand(modal, detail, action, extra));
+      b.addEventListener('click', () => {
+        const needsConfirm = ['kill', 'kick', 'ban', 'deop'].includes(action);
+        if (!needsConfirm) return runPlayerCommand(modal, detail, action, extra);
+        const msgMap = {
+          ban: 'Blocks this player from rejoining until pardoned.',
+          kick: 'Disconnects this player from the server.',
+          kill: 'Instantly kills this player in-game.',
+          deop: 'Removes operator privileges from this player.',
+        };
+        confirmDialog({
+          title: `${title} ${detail.name || 'player'}?`,
+          message: msgMap[action] || 'Proceed with this action?',
+          confirmLabel: title,
+          confirmClass: action === 'deop' ? 'btn-secondary' : 'btn-danger',
+          onConfirm: () => runPlayerCommand(modal, detail, action, extra),
+        });
+      });
       return b;
     };
     if (lowerName) {
-      quickGrid.append(
-        qCard('❤', 'Heal', 'Full HP', 'act-heal', 'heal'),
-        qCard('💔', 'Hurt (4 HP)', '2 hearts', 'act-hurt', 'damage', { amount: 4 }),
-        qCard('🍖', 'Feed', 'Full hunger', 'act-feed', 'feed'),
-        qCard('🥛', 'Clear effects', 'Remove buffs', 'act-fx', 'effect', { clear: true }),
-        qCard('🛡', opsSet.has(lowerName) ? 'Deop' : 'Make Op', opsSet.has(lowerName) ? 'Remove admin' : 'Grant admin', 'act-op', opsSet.has(lowerName) ? 'deop' : 'op'),
-        qCard('📜', wlSet.has(lowerName) ? 'Unwhitelist' : 'Whitelist', wlSet.has(lowerName) ? 'Remove access' : 'Allow join', 'act-wl', wlSet.has(lowerName) ? 'whitelist-remove' : 'whitelist-add'),
-        qCard('☠', 'Kill', 'Instant KO', 'act-danger', 'kill'),
-        qCard('👢', 'Kick', 'Disconnect', 'act-warn', 'kick'),
-        qCard('⛔', 'Ban', 'Block access', 'act-danger', 'ban')
+      const vitalsRow = el('div', { class: 'mc-action-grid compact' },
+        qCard(mcHeartSvg('full'), 'Heal', 'Full HP', 'act-heal', 'heal'),
+        qCard(mcHeartSvg('half'), 'Hurt (4)', '2 hearts', 'act-hurt', 'damage', { amount: 4 }),
+        qCard(mcDrumSvg('full'), 'Feed', 'Full food', 'act-feed', 'feed'),
+        qCard(iconHtml('refresh'), 'Cleanse', 'Clear buffs', 'act-fx', 'effect', { clear: true }),
+        qCard(stroke('<path d="M18 6 6 18M6 6l12 12"/>'), 'Kill', 'Instant KO', 'act-danger', 'kill')
+      );
+      const modRow = el('div', { class: 'mc-action-grid compact' },
+        qCard(iconHtml('shield'), opsSet.has(lowerName) ? 'Deop' : 'Make Op', opsSet.has(lowerName) ? 'Remove admin' : 'Grant admin', 'act-op', opsSet.has(lowerName) ? 'deop' : 'op'),
+        qCard(iconHtml('check'), wlSet.has(lowerName) ? 'Unwhitelist' : 'Whitelist', wlSet.has(lowerName) ? 'Remove access' : 'Allow join', 'act-wl', wlSet.has(lowerName) ? 'whitelist-remove' : 'whitelist-add'),
+        qCard(iconHtml('warning'), 'Kick', 'Disconnect', 'act-warn', 'kick'),
+        qCard(stroke('<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>'), 'Ban', 'Block access', 'act-danger', 'ban')
+      );
+      cmdPane.append(
+        el('div', { class: 'pd-section' },
+          el('div', { class: 'pd-section-title' }, 'Vitals & Effects'),
+          vitalsRow
+        )
+      );
+
+      // One-click gamemode pill selector
+      const gmIcons = {
+        survival: stroke('<path d="M14.5 17.5L3 6V3h3l11.5 11.5M13 19l6-6M16 16l4 4M19 21l2-2"/>'),
+        creative: stroke('<path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/>'),
+        adventure: stroke('<path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14"/>'),
+        spectator: stroke('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'),
+      };
+      const gmBar = el('div', { class: 'mc-gm-pills' });
+      for (const g of ['survival', 'creative', 'adventure', 'spectator']) {
+        const b = el('button', {
+          class: `mc-gm-pill${curGm === g ? ' active' : ''}`,
+          type: 'button',
+          disabled: !canCommand,
+        },
+          el('span', { class: 'mc-gm-ico', html: gmIcons[g] || '' }),
+          el('span', {}, prettyMcId(g))
+        );
+        b.addEventListener('click', () => runPlayerCommand(modal, detail, 'gamemode', { value: g }));
+        gmBar.append(b);
+      }
+      cmdPane.append(
+        el('div', { class: 'pd-section' },
+          el('div', { class: 'pd-section-title' }, 'Gamemode'),
+          gmBar
+        ),
+        el('div', { class: 'pd-section' },
+          el('div', { class: 'pd-section-title' }, 'Access & Moderation'),
+          modRow
+        )
       );
     }
-    cmdPane.append(quickGrid);
-
-    // One-click gamemode pills
-    const gmRow = el('div', { class: 'mc-gm-row' }, el('span', { class: 'mc-gui-label', style: 'margin:0' }, 'Gamemode'));
-    const curGm = detail.gamemode?.name || 'survival';
-    for (const g of ['survival', 'creative', 'adventure', 'spectator']) {
-      const b = btn(prettyMcId(g), `btn btn-sm ${curGm === g ? 'btn-primary' : 'btn-secondary'}`, {
-        disabled: !canCommand,
-        onClick: () => runPlayerCommand(modal, detail, 'gamemode', { value: g }),
-      });
-      gmRow.append(b);
-    }
-    cmdPane.append(gmRow);
 
     const cmds = el('div', { class: 'pd-cmd-grid' });
-    const makeForm = (...kids) => el('form', { class: 'pd-cmd-form' }, ...kids);
+    const makeForm = (labelTxt, cmdHint, submitLabel, submitCls, onSubmit, ...kids) => {
+      const submitBtn = el('button', { class: `btn ${submitCls} btn-sm`, type: 'submit', disabled: !canCommand }, submitLabel);
+      return el('form', {
+        class: 'pd-cmd-card',
+        onSubmit: (e) => { e.preventDefault(); if (canCommand) onSubmit(); },
+      },
+        el('div', { class: 'pd-cmd-card-head' },
+          el('span', { class: 'pd-cmd-card-title' }, labelTxt),
+          el('code', { class: 'pd-cmd-tag' }, cmdHint)
+        ),
+        el('div', { class: 'pd-cmd-card-row' }, ...kids, submitBtn)
+      );
+    };
     const dmgAmt = inp(2, { type: 'number', min: '0.5', max: '1000', step: '0.5' });
-    cmds.append(makeForm(field('Custom hurt (HP)', dmgAmt), btn('Hurt', 'btn btn-danger-soft btn-sm', {
-      disabled: !canCommand,
-      onClick: () => runPlayerCommand(modal, detail, 'damage', { amount: Number(dmgAmt.value) }),
-    })));
+    cmds.append(makeForm('Custom Damage', '/damage', 'Hurt', 'btn-danger-soft',
+      () => runPlayerCommand(modal, detail, 'damage', { amount: Number(dmgAmt.value) }),
+      field('HP', dmgAmt)));
     const xpAmt = inp(10, { type: 'number', min: '1', max: '100000' });
     const xpMode = el('select', { class: 'select select-sm' }, el('option', { value: 'add' }, 'Add'), el('option', { value: 'set' }, 'Set'));
     const xpUnit = el('select', { class: 'select select-sm' }, el('option', { value: 'levels' }, 'Levels'), el('option', { value: 'points' }, 'Points'));
-    cmds.append(makeForm(field('XP', xpAmt), field('Mode', xpMode), field('Unit', xpUnit), btn('Apply XP', 'btn btn-success btn-sm', {
-      disabled: !canCommand,
-      onClick: () => runPlayerCommand(modal, detail, 'xp', { amount: Number(xpAmt.value), mode: xpMode.value, unit: xpUnit.value }),
-    })));
+    cmds.append(makeForm('Experience', '/xp', 'Apply', 'btn-success',
+      () => runPlayerCommand(modal, detail, 'xp', { amount: Number(xpAmt.value), mode: xpMode.value, unit: xpUnit.value }),
+      field('Amt', xpAmt), field('Mode', xpMode), field('Unit', xpUnit)));
     const tpx = inp(detail.position ? fmtCoord(detail.position.x) : 0, { type: 'number', step: '0.1' });
     const tpy = inp(detail.position ? fmtCoord(detail.position.y) : 64, { type: 'number', step: '0.1' });
     const tpz = inp(detail.position ? fmtCoord(detail.position.z) : 0, { type: 'number', step: '0.1' });
-    cmds.append(makeForm(field('X', tpx), field('Y', tpy), field('Z', tpz), btn('Teleport', 'btn btn-secondary btn-sm', {
-      disabled: !canCommand,
-      onClick: () => runPlayerCommand(modal, detail, 'teleport', { x: Number(tpx.value), y: Number(tpy.value), z: Number(tpz.value) }),
-    })));
+    cmds.append(makeForm('Teleport', '/tp', 'Go', 'btn-secondary',
+      () => runPlayerCommand(modal, detail, 'teleport', { x: Number(tpx.value), y: Number(tpy.value), z: Number(tpz.value) }),
+      field('X', tpx), field('Y', tpy), field('Z', tpz)));
     const giveItem = inp('minecraft:diamond', { type: 'text', placeholder: 'minecraft:diamond', spellcheck: 'false' });
     const giveCount = inp(1, { type: 'number', min: '1', max: '6400' });
-    cmds.append(makeForm(field('Give item', giveItem), field('Count', giveCount), btn('Give', 'btn btn-primary btn-sm', {
-      disabled: !canCommand,
-      onClick: () => runPlayerCommand(modal, detail, 'give', { item: giveItem.value.trim(), count: Number(giveCount.value) }),
-    })));
+    cmds.append(makeForm('Give Item', '/give', 'Give', 'btn-primary',
+      () => runPlayerCommand(modal, detail, 'give', { item: giveItem.value.trim(), count: Number(giveCount.value) }),
+      field('Item ID', giveItem), field('Qty', giveCount)));
     const efSel = el('select', { class: 'select select-sm' });
     for (const eName of ['speed', 'haste', 'strength', 'regeneration', 'resistance', 'fire_resistance', 'water_breathing', 'night_vision', 'invisibility', 'jump_boost', 'slow_falling', 'saturation', 'glowing', 'absorption']) {
       efSel.append(el('option', { value: `minecraft:${eName}` }, prettyMcId(eName)));
     }
     const efDur = inp(60, { type: 'number', min: '1', max: '1000000' });
     const efAmp = inp(0, { type: 'number', min: '0', max: '255' });
-    cmds.append(makeForm(field('Effect', efSel), field('Sec', efDur), field('Amp', efAmp), btn('Apply', 'btn btn-secondary btn-sm', {
-      disabled: !canCommand,
-      onClick: () => runPlayerCommand(modal, detail, 'effect', { effect: efSel.value, duration: Number(efDur.value), amplifier: Number(efAmp.value) }),
-    })));
-    cmdPane.append(cmds);
+    cmds.append(makeForm('Status Effect', '/effect', 'Apply', 'btn-secondary',
+      () => runPlayerCommand(modal, detail, 'effect', { effect: efSel.value, duration: Number(efDur.value), amplifier: Number(efAmp.value) }),
+      field('Effect', efSel), field('Sec', efDur), field('Amp', efAmp)));
+    cmdPane.append(
+      el('div', { class: 'pd-section' },
+        el('div', { class: 'pd-section-title' }, 'Commands'),
+        cmds
+      )
+    );
     panes.controls = cmdPane;
 
     // Offline NBT editor pane
@@ -4464,41 +6093,245 @@
     return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="${area}" fill="${color}" opacity="0.16"/><path d="${line}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
   }
 
-  async function loadOverviewMetrics() {
+  async function loadOverviewMetrics(rangeArg) {
     try {
-      state.metrics = await api('GET', '/api/metrics');
+      const range = rangeArg || state.metricsRange || '1h';
+      state.metricsRange = range;
+      state.metrics = await api('GET', `/api/metrics?range=${encodeURIComponent(range)}`);
+      for (const b of $$('#ov-chart-range [data-metrics-range]')) {
+        b.classList.toggle('active', b.dataset.metricsRange === range);
+      }
       renderOverviewCharts();
     } catch {
       /* optional */
     }
   }
 
+  const CHART_SERIES_META = [
+    { key: 'players', label: 'Players', color: '#34d399', unit: '', maxOf: (pts, stats) => Math.max(state.maxPlayers || 20, stats.peakPlayers || 1, 1), get: (p) => Number(p.players) || 0, fmt: (p) => `${p.players || 0} players` },
+    { key: 'tps', label: 'TPS', color: '#fbbf24', unit: '', maxOf: () => 20, get: (p) => (typeof p.tps === 'number' ? p.tps : null), fmt: (p) => (typeof p.tps === 'number' ? `${p.tps.toFixed(1)} TPS` : '—') },
+    { key: 'memPct', label: 'Memory', color: '#38bdf8', unit: '%', maxOf: () => 100, get: (p) => Number(p.memPct) || 0, fmt: (p) => `${(Number(p.memPct) || 0).toFixed(1)}% RAM` },
+    { key: 'cpuPct', label: 'CPU', color: '#a78bfa', unit: '%', maxOf: () => 100, get: (p) => Number(p.cpuPct) || 0, fmt: (p) => `${(Number(p.cpuPct) || 0).toFixed(1)}% CPU` },
+  ];
+
   function renderOverviewCharts() {
     const wrap = $('#ov-charts');
+    const legendWrap = $('#ov-chart-legend');
     if (!wrap) return;
+    if (!state.chartVisible) state.chartVisible = { players: true, tps: true, memPct: true, cpuPct: true };
     const M = state.metrics;
-    const pts = M && Array.isArray(M.points) ? M.points : [];
+    const memLimitFallback = Number(state.system && state.system.memory && (state.system.memory.limitBytes || state.system.memory.totalBytes)) || 0;
+    const rawPts = (M && Array.isArray(M.points) ? M.points : []).map((p) => {
+      if ((!p.memPct || p.memPct <= 0) && p.memUsedBytes > 0 && memLimitFallback > 0) {
+        return { ...p, memPct: Math.min(100, Math.round((p.memUsedBytes / memLimitFallback) * 1000) / 10) };
+      }
+      return p;
+    });
     const stats = (M && M.stats) || {};
+
+    if (legendWrap) {
+      legendWrap.replaceChildren();
+      for (const s of CHART_SERIES_META) {
+        const active = state.chartVisible[s.key] !== false;
+        const lastPt = [...rawPts].reverse().find((p) => s.get(p) !== null);
+        const curText = lastPt ? s.fmt(lastPt).replace(' players', '').replace(' RAM', '').replace(' CPU', '').replace(' TPS', '') : '—';
+        const pill = el('button', {
+          class: `legend-pill${active ? ' active' : ''}`,
+          type: 'button',
+          onClick: () => {
+            state.chartVisible[s.key] = !active;
+            renderOverviewCharts();
+          },
+        },
+          el('span', { class: 'legend-dot', style: `background:${s.color}` }),
+          el('span', {}, s.label),
+          el('strong', {}, curText)
+        );
+        legendWrap.append(pill);
+      }
+    }
+
     wrap.replaceChildren();
-    const card = (label, valueText, subText, series, maxV, color) => el('div', { class: 'chart-card glass' },
-      el('div', { class: 'chart-head' },
-        el('div', {}, el('span', { class: 'metric-label' }, label), el('strong', { class: 'chart-val' }, valueText)),
-        el('span', { class: 'chart-sub' }, subText)
-      ),
-      el('div', { class: 'chart-svg', html: buildSparklineSvg(series, maxV, color) })
+    const W = 900;
+    const H = 200;
+    const padL = 6;
+    const padR = 6;
+    const padT = 10;
+    const padB = 10;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const pts = rawPts.length >= 2 ? rawPts : (rawPts.length === 1 ? [rawPts[0], { ...rawPts[0], t: rawPts[0].t + 60000 }] : []);
+    if (!pts.length) {
+      wrap.append(el('div', { class: 'chart-empty' },
+        el('span', { class: 'mini-icon', html: iconHtml('overview') }),
+        el('strong', {}, 'Waiting for telemetry'),
+        el('span', {}, 'Samples are recorded every minute while the server is online.')
+      ));
+      return;
+    }
+
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('class', 'combined-chart-svg');
+    svg.setAttribute('preserveAspectRatio', 'none');
+
+    const defs = document.createElementNS(ns, 'defs');
+    for (const s of CHART_SERIES_META) {
+      if (s.key === 'tps') continue;
+      const g = document.createElementNS(ns, 'linearGradient');
+      g.setAttribute('id', `cg-${s.key}`);
+      g.setAttribute('x1', '0'); g.setAttribute('x2', '0');
+      g.setAttribute('y1', '0'); g.setAttribute('y2', '1');
+      const st1 = document.createElementNS(ns, 'stop');
+      st1.setAttribute('offset', '0%');
+      st1.setAttribute('stop-color', s.color);
+      st1.setAttribute('stop-opacity', '0.18');
+      const st2 = document.createElementNS(ns, 'stop');
+      st2.setAttribute('offset', '100%');
+      st2.setAttribute('stop-color', s.color);
+      st2.setAttribute('stop-opacity', '0');
+      g.append(st1, st2);
+      defs.append(g);
+    }
+    svg.append(defs);
+
+    const gridSteps = [0, 25, 50, 75, 100];
+    for (const pct of gridSteps) {
+      const y = padT + plotH - (pct / 100) * plotH;
+      const line = document.createElementNS(ns, 'line');
+      line.setAttribute('x1', padL);
+      line.setAttribute('x2', W - padR);
+      line.setAttribute('y1', y);
+      line.setAttribute('y2', y);
+      line.setAttribute('stroke', 'rgba(255,255,255,0.07)');
+      line.setAttribute('stroke-width', '1');
+      line.setAttribute('vector-effect', 'non-scaling-stroke');
+      svg.append(line);
+    }
+
+    const baseLineY = padT + plotH;
+    for (const s of CHART_SERIES_META) {
+      if (state.chartVisible[s.key] === false) continue;
+      const maxV = Math.max(1, s.maxOf(pts, stats));
+      let d = '';
+      let areaD = '';
+      let segStartX = null;
+      let lastX = null;
+      let pen = false;
+      const closeArea = () => {
+        if (s.key !== 'tps' && segStartX !== null && lastX !== null) {
+          areaD += `L${lastX.toFixed(1)},${baseLineY.toFixed(1)} L${segStartX.toFixed(1)},${baseLineY.toFixed(1)} Z `;
+        }
+        segStartX = null;
+        lastX = null;
+      };
+      for (let i = 0; i < pts.length; i++) {
+        const rawV = s.get(pts[i]);
+        if (rawV === null || !Number.isFinite(rawV)) { closeArea(); pen = false; continue; }
+        const x = padL + (i / Math.max(1, pts.length - 1)) * plotW;
+        const norm = Math.max(0, Math.min(1, rawV / maxV));
+        const y = padT + plotH - norm * plotH;
+        if (!pen) segStartX = x;
+        d += `${pen ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)} `;
+        areaD += `${pen ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)} `;
+        lastX = x;
+        pen = true;
+      }
+      closeArea();
+      if (!d) continue;
+      if (areaD && s.key !== 'tps') {
+        const area = document.createElementNS(ns, 'path');
+        area.setAttribute('d', areaD.trim());
+        area.setAttribute('fill', `url(#cg-${s.key})`);
+        svg.append(area);
+      }
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', d.trim());
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', s.color);
+      path.setAttribute('stroke-width', '2.2');
+      path.setAttribute('stroke-linejoin', 'round');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('vector-effect', 'non-scaling-stroke');
+      svg.append(path);
+    }
+
+    const stage = el('div', { class: 'combined-chart-stage' });
+    const guide = el('div', { class: 'chart-hover-line hidden' });
+    const dotsLayer = el('div', { class: 'chart-hover-dots hidden' });
+    const dotMap = new Map();
+    for (const s of CHART_SERIES_META) {
+      const dot = el('div', { class: 'chart-hover-dot hidden', style: `background:${s.color}` });
+      dotMap.set(s.key, dot);
+      dotsLayer.append(dot);
+    }
+    const tip = el('div', { class: 'combined-chart-tooltip hidden' });
+    stage.append(svg, guide, dotsLayer, tip);
+
+    stage.addEventListener('pointermove', (e) => {
+      const rect = stage.getBoundingClientRect();
+      if (!rect.width) return;
+      const rel = ((e.clientX - rect.left) / rect.width);
+      const frac = Math.max(0, Math.min(1, (rel * W - padL) / plotW));
+      const idx = Math.round(frac * (pts.length - 1));
+      const pt = pts[idx];
+      const xPct = ((padL + (idx / Math.max(1, pts.length - 1)) * plotW) / W) * 100;
+      guide.style.left = `${xPct}%`;
+      guide.style.top = `${(padT / H) * 100}%`;
+      guide.style.bottom = `${(padB / H) * 100}%`;
+      guide.classList.remove('hidden');
+      dotsLayer.classList.remove('hidden');
+
+      for (const s of CHART_SERIES_META) {
+        const dot = dotMap.get(s.key);
+        const rawV = state.chartVisible[s.key] !== false ? s.get(pt) : null;
+        if (rawV === null || !Number.isFinite(rawV)) {
+          dot.classList.add('hidden');
+          continue;
+        }
+        const maxV = Math.max(1, s.maxOf(pts, stats));
+        const norm = Math.max(0, Math.min(1, rawV / maxV));
+        const yPct = ((padT + plotH - norm * plotH) / H) * 100;
+        dot.style.left = `${xPct}%`;
+        dot.style.top = `${yPct}%`;
+        dot.classList.remove('hidden');
+      }
+
+      tip.replaceChildren(
+        el('div', { class: 'ctt-time' }, new Date(pt.t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })),
+        ...CHART_SERIES_META.filter((s) => state.chartVisible[s.key] !== false).map((s) =>
+          el('div', { class: 'ctt-row' },
+            el('span', { class: 'legend-dot', style: `background:${s.color}` }),
+            el('span', { class: 'ctt-lbl' }, s.label),
+            el('strong', {}, s.fmt(pt))
+          )
+        )
+      );
+      if (xPct > 55) {
+        tip.style.left = `${Math.max(4, xPct - 2)}%`;
+        tip.style.transform = 'translateX(-100%)';
+      } else {
+        tip.style.left = `${Math.min(96, xPct + 2)}%`;
+        tip.style.transform = 'none';
+      }
+      tip.classList.remove('hidden');
+    });
+    stage.addEventListener('pointerleave', () => {
+      guide.classList.add('hidden');
+      dotsLayer.classList.add('hidden');
+      tip.classList.add('hidden');
+    });
+
+    const yAxis = el('div', { class: 'chart-y-axis', 'aria-hidden': 'true' },
+      ...[100, 75, 50, 25, 0].map((pct) => el('span', {}, `${pct}%`))
     );
-    const playerSeries = pts.map((p) => p.players || 0);
-    const memSeries = pts.map((p) => p.memPct || 0);
-    const cpuSeries = pts.map((p) => p.cpuPct || 0);
-    const curPlayers = playerSeries.length ? playerSeries[playerSeries.length - 1] : (state.players.length || 0);
-    const maxP = Math.max(state.maxPlayers || 20, stats.peakPlayers || 1, 1);
-    const curMem = memSeries.length ? memSeries[memSeries.length - 1] : 0;
-    const curCpu = cpuSeries.length ? cpuSeries[cpuSeries.length - 1] : 0;
-    wrap.append(
-      card('Players history', `${curPlayers} now`, `Peak ${stats.peakPlayers || 0}`, playerSeries, maxP, '#34d399'),
-      card('Memory history', `${curMem.toFixed(0)}%`, stats.samples ? `${stats.uptimePct || 0}% up` : 'Sampling…', memSeries, 100, '#38bdf8'),
-      card('CPU history', `${curCpu.toFixed(0)}%`, stats.avgTps ? `Avg ${stats.avgTps} TPS` : 'Sampling…', cpuSeries, 100, '#a78bfa')
+    const timeIdxs = [...new Set([0, Math.floor((pts.length - 1) / 2), pts.length - 1])];
+    const xAxis = el('div', { class: 'chart-x-axis', 'aria-hidden': 'true' },
+      ...timeIdxs.map((ti) => el('span', {}, new Date(pts[ti].t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })))
     );
+    wrap.append(el('div', { class: 'combined-chart-grid' }, yAxis, stage), xAxis);
   }
 
   async function loadNetworkView() {
@@ -4554,16 +6387,182 @@
   }
 
   function switchSettingsTab(tab) {
-    const valid = ['server', 'storage', 'addons'].includes(tab) ? tab : 'server';
+    if (tab === 'storage') {
+      setView('backups');
+      return;
+    }
+    const valid = ['server', 'schedules', 'addons'].includes(tab) ? tab : 'server';
     state.settingsTab = valid;
+    if (state.view === 'settings') updateLocationHash('settings', valid);
     for (const b of $$('[data-settings-tab]')) b.classList.toggle('active', b.dataset.settingsTab === valid);
-    for (const name of ['server', 'storage', 'addons']) {
+    for (const name of ['server', 'schedules', 'addons']) {
       const pane = $(`#settings-pane-${name}`);
       if (pane) pane.classList.toggle('hidden', name !== valid);
     }
-    if (valid === 'server') loadConfig();
-    else if (valid === 'storage') loadBackups();
+    if (valid === 'server') {
+      if (!isConfigDirty()) loadConfig();
+    } else if (valid === 'schedules') loadSchedules();
     else renderSettingsAddons();
+  }
+
+  async function loadSchedules() {
+    const swSeq = state.switchSeq;
+    try {
+      const res = await api('GET', '/api/schedules');
+      if (swSeq !== state.switchSeq) return;
+      state.schedules = (res && Array.isArray(res.tasks)) ? res.tasks : [];
+      renderSchedules();
+    } catch (err) {
+      if (swSeq === state.switchSeq) reportError(err, 'Could not load scheduled tasks');
+    }
+  }
+
+  function renderSchedules() {
+    const list = $('#sched-list');
+    if (!list) return;
+    list.replaceChildren();
+    const tasks = state.schedules || [];
+    if (!tasks.length) {
+      list.append(el('div', { class: 'empty-state' },
+        el('h3', {}, 'No scheduled tasks yet'),
+        el('p', {}, 'Add an automated restart (with optional wait-until-empty) or recurring console command.')
+      ));
+      return;
+    }
+    for (const t of tasks) {
+      const when = t.mode === 'daily' ? `Daily at ${t.dailyTime}` : `Every ${t.intervalMinutes}m`;
+      const meta = [when];
+      if (t.type === 'restart' && t.waitUntilEmpty) meta.push('Waits until empty');
+      if (t.waitingForEmpty) meta.push('Waiting for players to leave…');
+      else if (t.enabled && t.nextRunAt) meta.push(`Next: ${fmtDateTime(t.nextRunAt)}`);
+      if (t.lastResult) meta.push(t.lastResult);
+
+      const toggle = el('input', { type: 'checkbox', checked: Boolean(t.enabled) });
+      toggle.addEventListener('change', async () => {
+        try {
+          const res = await api('PUT', `/api/schedules/${encodeURIComponent(t.id)}`, { enabled: toggle.checked });
+          state.schedules = res.tasks || [];
+          renderSchedules();
+        } catch (err) {
+          toggle.checked = !toggle.checked;
+          reportError(err, 'Could not update task');
+        }
+      });
+
+      list.append(el('div', { class: `sched-row${t.waitingForEmpty ? ' is-waiting' : ''}` },
+        el('div', { class: 'sched-main' },
+          el('div', { class: 'sched-title-row' },
+            el('span', { class: `badge ${t.type === 'restart' ? 'badge-warn' : 'badge-info'}` }, t.type === 'restart' ? 'Restart' : 'Command'),
+            el('strong', {}, t.name),
+            t.waitingForEmpty ? el('span', { class: 'badge badge-live' }, 'Waiting') : null
+          ),
+          t.type === 'command' ? el('div', { class: 'mono sched-cmd' }, `/${t.command}`) : null,
+          el('div', { class: 'inline-hint', style: 'margin:3px 0 0' }, meta.join(' · '))
+        ),
+        el('div', { class: 'sched-actions' },
+          el('label', { class: 'switch switch-sm', title: t.enabled ? 'Enabled' : 'Disabled' }, toggle, el('span', { class: 'switch-slider' })),
+          btn('Run now', 'btn btn-secondary btn-sm', { onClick: async () => {
+            try {
+              const res = await api('POST', `/api/schedules/${encodeURIComponent(t.id)}/run`, {});
+              state.schedules = res.tasks || [];
+              renderSchedules();
+              toast(res.result || 'Task triggered', res.ok ? 'success' : 'warn');
+            } catch (err) { reportError(err, 'Could not run task'); }
+          } }),
+          btn('Edit', 'btn btn-ghost btn-sm', { onClick: () => openScheduleModal(t) }),
+          btn('Delete', 'btn btn-danger-soft btn-sm', { onClick: async () => {
+            try {
+              const res = await api('DELETE', `/api/schedules/${encodeURIComponent(t.id)}`);
+              state.schedules = res.tasks || [];
+              renderSchedules();
+              toast('Task deleted', 'info');
+            } catch (err) { reportError(err, 'Could not delete task'); }
+          } })
+        )
+      ));
+    }
+  }
+
+  function openScheduleModal(existing = null) {
+    const isEdit = Boolean(existing);
+    const nameIn = el('input', { class: 'input', type: 'text', maxlength: '60', value: existing ? existing.name : '', placeholder: 'e.g. Nightly restart' });
+    const typeSel = el('select', { class: 'select' },
+      el('option', { value: 'restart' }, 'Restart server'),
+      el('option', { value: 'command' }, 'Run console command')
+    );
+    typeSel.value = existing ? existing.type : 'restart';
+    const modeSel = el('select', { class: 'select' },
+      el('option', { value: 'daily' }, 'Daily at time'),
+      el('option', { value: 'interval' }, 'Every N minutes')
+    );
+    modeSel.value = existing ? existing.mode : 'daily';
+    const timeIn = el('input', { class: 'input', type: 'time', value: existing ? existing.dailyTime : '04:00' });
+    const intIn = el('input', { class: 'input', type: 'number', min: '5', max: '10080', value: String(existing ? existing.intervalMinutes : 360) });
+    const cmdIn = el('input', { class: 'input mono', type: 'text', maxlength: '300', value: existing ? existing.command : 'say Server check-in!', placeholder: 'say Hello players! or save-all' });
+    const waitCb = el('input', { type: 'checkbox', checked: existing ? Boolean(existing.waitUntilEmpty) : true });
+    const annCb = el('input', { type: 'checkbox', checked: existing ? Boolean(existing.announceRestart) : true });
+
+    const cmdWrap = el('label', { class: 'field' }, el('span', {}, 'Console command'), cmdIn);
+    const restartOpts = el('div', { class: 'stack-xs' },
+      el('label', { class: 'check-inline' }, waitCb, el('span', {}, 'Wait until empty (delay restart while players are online)')),
+      el('label', { class: 'check-inline' }, annCb, el('span', {}, 'Broadcast 10-second warning when players are online'))
+    );
+    const timeWrap = el('label', { class: 'field' }, el('span', {}, 'Time (24h container time)'), timeIn);
+    const intWrap = el('label', { class: 'field' }, el('span', {}, 'Interval (minutes, min 5)'), intIn);
+
+    const syncVis = () => {
+      const isCmd = typeSel.value === 'command';
+      cmdWrap.classList.toggle('hidden', !isCmd);
+      restartOpts.classList.toggle('hidden', isCmd);
+      timeWrap.classList.toggle('hidden', modeSel.value !== 'daily');
+      intWrap.classList.toggle('hidden', modeSel.value !== 'interval');
+    };
+    typeSel.addEventListener('change', syncVis);
+    modeSel.addEventListener('change', syncVis);
+    syncVis();
+
+    openModal({
+      title: isEdit ? 'Edit Scheduled Task' : 'New Scheduled Task',
+      subtitle: 'Runs automatically on this server while the panel is online',
+      body: el('div', { class: 'stack-sm' },
+        el('label', { class: 'field' }, el('span', {}, 'Task name'), nameIn),
+        el('div', { class: 'form-grid' },
+          el('label', { class: 'field' }, el('span', {}, 'Action'), typeSel),
+          el('label', { class: 'field' }, el('span', {}, 'Schedule mode'), modeSel)
+        ),
+        timeWrap,
+        intWrap,
+        cmdWrap,
+        restartOpts
+      ),
+      actions: [
+        { label: 'Cancel', class: 'btn btn-ghost' },
+        {
+          label: isEdit ? 'Save task' : 'Create task',
+          class: 'btn btn-primary',
+          icon: 'check',
+          onClick: async () => {
+            const payload = {
+              name: nameIn.value.trim(),
+              type: typeSel.value,
+              mode: modeSel.value,
+              dailyTime: timeIn.value || '04:00',
+              intervalMinutes: Number(intIn.value) || 360,
+              command: cmdIn.value.trim(),
+              waitUntilEmpty: waitCb.checked,
+              announceRestart: annCb.checked,
+              enabled: existing ? existing.enabled : true,
+            };
+            const res = isEdit
+              ? await api('PUT', `/api/schedules/${encodeURIComponent(existing.id)}`, payload)
+              : await api('POST', '/api/schedules', payload);
+            state.schedules = res.tasks || [];
+            renderSchedules();
+            toast(isEdit ? 'Task updated' : 'Task created', 'success');
+          },
+        },
+      ],
+    });
   }
 
   function renderSettingsAddons() {
@@ -4591,8 +6590,8 @@
     }
     if (info) {
       info.replaceChildren(
-        el('div', { class: 'info-row' }, el('span', { class: 'info-label' }, 'Panel version'), el('span', { class: 'info-value mono' }, `v${state.panelVersion || '2.0.0'}`)),
-        el('div', { class: 'info-row' }, el('span', { class: 'info-label' }, 'Settings scope'), el('span', { class: 'info-value' }, 'Isolated per server in /Server/.panel/')),
+        el('div', { class: 'info-row' }, el('span', { class: 'info-label' }, 'Panel version'), el('span', { class: 'info-value mono' }, `v${state.panelVersion || '3.0.0'}`)),
+        el('div', { class: 'info-row' }, el('span', { class: 'info-label' }, 'Settings scope'), el('span', { class: 'info-value' }, 'Isolated per server')),
         el('div', { class: 'info-row' }, el('span', { class: 'info-label' }, 'Addons mode'), el('span', { class: 'info-value' }, hasAddon('playit') ? 'Playit.gg addon enabled' : 'Core (no tunnel addon)'))
       );
     }
@@ -4604,7 +6603,12 @@
   function serverPanelUrl(s) {
     if (!s) return null;
     if (s.isCurrent) return location.origin;
-    if (s.panelUrl) return s.panelUrl;
+    if (s.panelUrl) {
+      try {
+        const u = new URL(s.panelUrl, location.origin);
+        if (u.protocol === 'http:' || u.protocol === 'https:') return u.toString();
+      } catch { /* ignore unsafe URL */ }
+    }
     if (s.panelPort) {
       const proto = location.protocol === 'https:' ? 'https:' : 'http:';
       const host = location.hostname || 'localhost';
@@ -4651,6 +6655,85 @@
           else selectServer(s.pairId, state.view);
         }
       },
+    });
+  }
+
+  function openCreateServerWizard() {
+    const nameIn = el('input', { class: 'input', type: 'text', maxlength: '48', placeholder: 'e.g. Survival SMP' });
+    const idIn = el('input', { class: 'input', type: 'text', maxlength: '40', placeholder: 'e.g. survival-smp' });
+    nameIn.addEventListener('input', () => {
+      if (!idIn.dataset.touched) idIn.value = nameIn.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+    });
+    idIn.addEventListener('input', () => { idIn.dataset.touched = '1'; });
+
+    const srvList = (state.servers && Array.isArray(state.servers.servers)) ? state.servers.servers : [];
+    const templateSel = el('select', { class: 'select' },
+      el('option', { value: 'fresh' }, 'Fresh server (choose loader & MC version after)'),
+      el('option', { value: 'clone', disabled: srvList.length === 0 }, srvList.length ? 'Clone from existing server' : 'Clone from existing server (none available)'),
+      el('option', { value: 'modpack' }, 'Modrinth Modpack starter')
+    );
+    const cloneSel = el('select', { class: 'select hidden', disabled: srvList.length === 0 });
+    for (const s of srvList) cloneSel.append(el('option', { value: s.pairId }, s.displayName || s.pairId));
+    templateSel.addEventListener('change', () => { cloneSel.classList.toggle('hidden', templateSel.value !== 'clone'); });
+
+    const memIn = el('input', { class: 'input', type: 'number', min: '1024', max: '32768', step: '512', value: '4096' });
+    const cpuIn = el('input', { class: 'input', type: 'number', min: '0', max: '16', step: '0.5', value: '2' });
+    const ramPresets = el('div', { class: 'dial-presets' },
+      ...[2, 4, 6, 8].map((gb) => btn(`${gb} GB`, 'dial-preset-btn', { onClick: () => { memIn.value = String(gb * 1024); } }))
+    );
+    const pubCb = el('input', { type: 'checkbox', checked: true });
+    const wakeCb = el('input', { type: 'checkbox', checked: true });
+
+    const body = el('div', { class: 'stack-sm' },
+      el('div', { class: 'form-grid' },
+        el('label', { class: 'field' }, el('span', {}, 'Display name'), nameIn),
+        el('label', { class: 'field' }, el('span', {}, 'Container / Server ID'), idIn)
+      ),
+      el('label', { class: 'field' }, el('span', {}, 'Starting template'), templateSel),
+      cloneSel,
+      ramPresets,
+      el('div', { class: 'form-grid' },
+        el('label', { class: 'field' }, el('span', {}, 'Memory limit (MB)'), memIn),
+        el('label', { class: 'field' }, el('span', {}, 'CPU cores (0 = unlimited)'), cpuIn)
+      ),
+      el('label', { class: 'check-inline' }, pubCb, el('span', {}, 'Publish host ports automatically (MC & Panel)')),
+      el('label', { class: 'check-inline' }, wakeCb, el('span', {}, 'Enable Wake-on-Connect sleep proxy by default'))
+    );
+
+    openModal({
+      title: 'Create New Server',
+      subtitle: 'Creates a new Minecraft server on this host',
+      body,
+      actions: [
+        { label: 'Cancel', class: 'btn btn-ghost' },
+        {
+          label: 'Create Server',
+          class: 'btn btn-primary',
+          icon: 'plus',
+          onClick: async () => {
+            const pairId = idIn.value.trim();
+            const name = nameIn.value.trim() || pairId;
+            if (!pairId) throw new Error('Enter a valid server name/ID');
+            if (templateSel.value === 'clone' && !cloneSel.value) throw new Error('Select a server to clone');
+            const res = await api('POST', '/api/servers/create', {
+              pairId,
+              name,
+              memoryMb: Number(memIn.value) || 4096,
+              cpuCores: Number(cpuIn.value) || 0,
+              publishPorts: pubCb.checked,
+              wakeOnConnect: wakeCb.checked,
+              cloneFrom: templateSel.value === 'clone' ? cloneSel.value : undefined,
+            });
+            toast(`Created ${res.displayName}${res.panelPort ? ` (Panel :${res.panelPort})` : ''}`, 'success', 5000);
+            await loadServers();
+            if (templateSel.value === 'modpack') {
+              const typeSel = $('#mod-type');
+              if (typeSel) typeSel.value = 'modpack';
+              await selectServer(res.pairId, 'mods');
+            }
+          },
+        },
+      ],
     });
   }
 
@@ -4723,26 +6806,34 @@
       placeholder: s.defaultName || s.pairId,
       spellcheck: 'false',
     });
-    const form = el('form', { class: 'stack-sm', autocomplete: 'off' },
+    const saveName = async () => {
+      const name = input.value.trim();
+      await api('PUT', '/api/servers/names', { pairId: s.pairId, name });
+      toast(name ? `Renamed to ${name}` : `Reset name to ${s.defaultName || s.pairId}`, 'success');
+      await loadServers();
+    };
+    const body = el('div', { class: 'stack-sm' },
       el('label', { class: 'field' }, el('span', {}, 'Display name'), input),
       el('p', { class: 'inline-hint', style: 'margin-top:0' }, 'Leave blank to reset to the container default name.')
     );
-    const { close } = openModal(`Rename ${s.displayName || s.pairId}`, form, {
-      footer: [
-        btn('Cancel', 'btn btn-ghost', { onClick: () => close() }),
-        btn('Save name', 'btn btn-primary', { onClick: () => form.requestSubmit() }),
+    const modal = openModal({
+      title: `Rename ${s.displayName || s.pairId}`,
+      subtitle: `Server ID: ${s.pairId}`,
+      body,
+      actions: [
+        { label: 'Cancel', class: 'btn btn-ghost' },
+        { label: 'Save name', class: 'btn btn-primary', icon: 'check', onClick: saveName },
       ],
     });
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      try {
-        const name = input.value.trim();
-        await api('PUT', '/api/servers/names', { pairId: s.pairId, name });
-        toast(name ? `Renamed to ${name}` : `Reset name to ${s.defaultName || s.pairId}`, 'success');
-        close();
-        await loadServers();
-      } catch (err) {
-        reportError(err, 'Could not rename server');
+    input.addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        try {
+          await saveName();
+          if (modal && modal.close) modal.close();
+        } catch (err) {
+          reportError(err, 'Could not rename server');
+        }
       }
     });
     setTimeout(() => input.focus(), 40);
@@ -4816,7 +6907,7 @@
         el('div', { class: 'metric glass' },
           el('div', { class: 'metric-head' }, el('span', { class: 'metric-label' }, 'Avg ping'), el('span', { class: 'metric-icon', html: iconHtml('network') })),
           el('div', { class: 'metric-value' }, el('span', {}, fleet.avgLatencyMs !== null && fleet.avgLatencyMs !== undefined ? `${fleet.avgLatencyMs}ms` : '—')),
-          el('div', { class: 'metric-sub' }, hasAddon('playit') ? 'Playit addon installed' : 'Direct port mode')
+          el('div', { class: 'metric-sub' }, fleet.mcOnline > 0 ? 'Across online servers' : 'No online servers')
         )
       );
     }
@@ -4869,10 +6960,29 @@
       const isSelected = s.pairId === state.activeServerId;
       const conn = s.isCurrent ? 'local' : (!s.running ? 'offline' : (s.connectionState === 'connected' ? 'connected' : 'auth_required'));
       const dotClass = mc && mc.online ? 'state-running' : s.running ? 'state-starting' : 'state-stopped';
-      const card = el('div', { class: `srv-card${isSelected ? ' is-selected' : ''}${!s.running ? ' is-offline' : ''}` });
+      const canOpen = Boolean(s.running || s.isCurrent);
+      const card = el('div', {
+        class: `srv-card${isSelected ? ' is-selected' : ''}${!s.running ? ' is-offline' : ''}${canOpen ? ' is-clickable' : ''}`,
+        role: canOpen ? 'button' : null,
+        tabindex: canOpen ? '0' : null,
+        title: canOpen ? (conn === 'auth_required' ? `Click to connect to ${s.displayName || s.pairId}` : `Click to open ${s.displayName || s.pairId}`) : 'Container is stopped — start it first',
+      });
+      if (canOpen) {
+        card.addEventListener('click', (e) => {
+          if (e.target && e.target.closest('button, a, input, select')) return;
+          selectServer(s.pairId, 'overview');
+        });
+        card.addEventListener('keydown', (e) => {
+          if (e.target !== card) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            selectServer(s.pairId, 'overview');
+          }
+        });
+      }
 
       const badges = el('div', { class: 'srv-card-badges' });
-      if (conn === 'local') badges.append(el('span', { class: 'badge badge-info' }, 'This hub'));
+      if (conn === 'local') badges.append(el('span', { class: 'badge badge-info' }, 'Local'));
       else if (conn === 'connected') badges.append(el('span', { class: 'badge badge-success' }, s.sso ? 'SSO' : 'Connected'));
       else if (conn === 'auth_required') badges.append(el('span', { class: 'badge badge-warn' }, 'Sign in'));
       else badges.append(el('span', { class: 'badge badge-muted' }, 'Stopped'));
@@ -4901,6 +7011,11 @@
               : (s.running ? 'Server starting up…' : `${s.containerName || s.pairId} — container stopped`)
           ),
           el('div', { class: 'srv-meta' },
+            s.running && (s.uptimeMs > 0 || (s.statusText && /^Up\b/i.test(s.statusText)))
+              ? el('span', { class: 'srv-uptime-badge', title: s.statusText || 'Uptime' },
+                  el('span', { class: 'mini-icon', html: iconHtml('clock') }),
+                  s.uptimeMs > 0 ? fmtDuration(s.uptimeMs) : s.statusText.replace(/^Up\s+/i, ''))
+              : null,
             s.gamePort ? el('span', { class: 'srv-port' }, `MC :${s.gamePort}`) : null,
             s.internalIp ? el('span', { class: 'srv-port' }, s.internalIp) : null,
             mc && mc.versionName ? el('span', { class: 'srv-port' }, mc.versionName) : null,
@@ -4911,28 +7026,57 @@
       );
 
       const actions = el('div', { class: 'srv-actions' });
-      const primaryLabel = !s.running && !s.isCurrent ? 'Offline' : (conn === 'auth_required' ? 'Connect' : (isSelected ? 'Open' : 'Manage'));
-      actions.append(btn(primaryLabel, `btn ${conn === 'auth_required' ? 'btn-secondary' : 'btn-primary'} btn-sm`, {
-        icon: conn === 'auth_required' ? 'shield' : 'overview',
-        disabled: !s.running && !s.isCurrent,
-        title: !s.running && !s.isCurrent ? 'Start container first' : `Open ${s.displayName || s.pairId}`,
-        onClick: () => selectServer(s.pairId, 'overview'),
-      }));
-
-      if (!s.isCurrent) {
-        if (!s.running) {
-          actions.append(btn('Start', 'btn btn-success btn-sm', { icon: 'play', onClick: () => confirmRemoteServerAction(s, 'start') }));
-          actions.append(btn('', 'btn btn-ghost btn-sm srv-link-btn', {
-            icon: 'trash',
-            title: 'Remove stopped container (keeps world data)',
-            onClick: () => confirmRemoveContainer(s),
-          }));
+      const stopAct = (fn) => (e) => { e.stopPropagation(); fn(); };
+      const confirmLocalHubAction = (action) => {
+        if (state.activeServerId === s.pairId) return confirmServerAction(action);
+        const label = action === 'start' ? 'Start' : action === 'restart' ? 'Restart' : 'Stop';
+        const doLocal = async () => {
+          const r = await fetch(`/api/server/${action}`, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'X-CSRF-Token': state.csrf },
+          });
+          if (!r.ok) {
+            const j = await r.json().catch(() => ({}));
+            throw new Error(j.error || `HTTP ${r.status}`);
+          }
+          toast(`${label} sent to ${s.displayName || s.pairId}`, 'success');
+          await loadServers();
+        };
+        if (action === 'start') return doLocal().catch((err) => reportError(err, 'Could not start server'));
+        confirmDialog({
+          title: `${label} ${s.displayName || s.pairId}?`,
+          message: action === 'stop'
+            ? 'Saves the world and stops the Minecraft server process on this hub.'
+            : 'Saves the world and restarts the Minecraft server process on this hub.',
+          confirmLabel: label,
+          confirmClass: action === 'stop' ? 'btn-danger-soft' : 'btn-secondary',
+          onConfirm: doLocal,
+        });
+      };
+      if (s.isCurrent) {
+        const localRunning = Boolean((mc && mc.online) || (state.activeServerId === s.pairId && isAlive()));
+        if (localRunning) {
+          actions.append(
+            btn('Restart', 'btn btn-secondary btn-sm', { icon: 'restart', onClick: stopAct(() => confirmLocalHubAction('restart')) }),
+            btn('Stop', 'btn btn-danger-soft btn-sm', { icon: 'stop', onClick: stopAct(() => confirmLocalHubAction('stop')) })
+          );
         } else {
           actions.append(
-            btn('Restart', 'btn btn-secondary btn-sm', { icon: 'restart', onClick: () => confirmRemoteServerAction(s, 'restart') }),
-            btn('Stop', 'btn btn-danger-soft btn-sm', { icon: 'stop', onClick: () => confirmRemoteServerAction(s, 'stop') })
+            btn('Start', 'btn btn-success btn-sm', { icon: 'play', onClick: stopAct(() => confirmLocalHubAction('start')) })
           );
         }
+      } else if (!s.running) {
+        actions.append(btn('Start', 'btn btn-success btn-sm', { icon: 'play', onClick: stopAct(() => confirmRemoteServerAction(s, 'start')) }));
+        actions.append(btn('', 'btn btn-ghost btn-sm srv-link-btn', {
+          icon: 'trash',
+          title: 'Remove stopped container (keeps world data)',
+          onClick: stopAct(() => confirmRemoveContainer(s)),
+        }));
+      } else {
+        actions.append(
+          btn('Restart', 'btn btn-secondary btn-sm', { icon: 'restart', onClick: stopAct(() => confirmRemoteServerAction(s, 'restart')) }),
+          btn('Stop', 'btn btn-danger-soft btn-sm', { icon: 'stop', onClick: stopAct(() => confirmRemoteServerAction(s, 'stop')) })
+        );
       }
 
       actions.append(el('span', { class: 'srv-spacer' }));
@@ -4955,7 +7099,7 @@
           });
         },
       }));
-      actions.append(btn('', 'btn btn-ghost btn-sm srv-link-btn', {
+      actions.append(btn('Edit', 'btn btn-ghost btn-sm srv-link-btn', {
         icon: 'edit',
         title: 'Rename server',
         onClick: () => openRenameServerModal(s),
@@ -5078,6 +7222,7 @@
         errBar.classList.add('hidden');
       }
     }
+    updateFloatingSaveBar();
   }
 
   function renderFilesTree() {
@@ -5089,7 +7234,10 @@
     box.replaceChildren();
     if (filesState.dir) {
       const parent = filesState.dir.includes('/') ? filesState.dir.slice(0, filesState.dir.lastIndexOf('/')) : '';
-      const up = el('button', { class: 'file-row is-dir', type: 'button' }, el('span', { class: 'file-ico' }, '↩'), el('span', {}, '..'));
+      const up = el('button', { class: 'file-row is-dir', type: 'button' },
+        el('span', { class: 'file-ico is-nav', html: stroke('<polyline points="15 18 9 12 15 6"/>') }),
+        el('span', {}, '..')
+      );
       up.addEventListener('click', () => loadFilesDir(parent));
       box.append(up);
     }
@@ -5098,17 +7246,20 @@
       box.append(el('div', { class: 'muted-empty', style: 'padding:12px;font-size:12px' }, 'No editable files here.'));
       return;
     }
+    const LANG_PILL = { json: 'JSN', yaml: 'YML', toml: 'TML', ini: 'INI', properties: 'PRP', cfg: 'CFG', snbt: 'NBT', log: 'LOG' };
     for (const ent of items) {
       const active = ent.type === 'file' && ent.path === filesState.activePath;
-      const ico = ent.type === 'dir' ? '📁' : ent.lang === 'json' ? '{}' : ent.lang === 'yaml' ? 'Y' : ent.lang === 'toml' ? 'T' : ent.lang === 'log' ? 'L' : '⚙';
+      const icoNode = ent.type === 'dir'
+        ? el('span', { class: 'file-ico lang-dir', html: iconHtml('folder') })
+        : el('span', { class: `file-pill lang-${ent.lang || 'text'}` }, LANG_PILL[ent.lang] || 'TXT');
       const row = el('button', {
         class: `file-row${ent.type === 'dir' ? ' is-dir' : ''}${active ? ' active' : ''}`,
         type: 'button',
         title: ent.path,
       },
-        el('span', { class: `file-ico lang-${ent.lang || 'dir'}` }, ico),
+        icoNode,
         el('span', { class: 'file-name' }, ent.name),
-        ent.type === 'file' && !ent.editable ? el('span', { class: 'badge badge-muted', style: 'font-size:0.6rem;padding:1px 4px' }, 'RO') : null
+        ent.type === 'file' && !ent.editable ? el('span', { class: 'file-ro-badge', title: 'Read-only file' }, 'RO') : null
       );
       row.addEventListener('click', () => {
         if (ent.type === 'dir') loadFilesDir(ent.path);
@@ -5120,20 +7271,41 @@
 
   async function loadFilesDir(dir = '') {
     bindFilesEvents();
+    const swSeq = state.switchSeq;
     try {
       const data = await api('GET', `/api/files?path=${encodeURIComponent(dir)}`);
+      if (swSeq !== state.switchSeq) return;
       filesState.dir = data.path || '';
       filesState.entries = Array.isArray(data.entries) ? data.entries : [];
       renderFilesTree();
     } catch (err) {
-      reportError(err, 'Could not list server files');
+      if (swSeq === state.switchSeq) reportError(err, 'Could not list server files');
     }
   }
 
-  async function openEditorFile(filePath) {
-    if (filesState.dirty && !window.confirm('You have unsaved changes. Discard them?')) return;
+  let fileReadSeq = 0;
+  async function openEditorFile(filePath, forceDiscard = false) {
+    if (!forceDiscard && filesState.dirty) {
+      openModal({
+        title: 'Unsaved file changes',
+        subtitle: filesState.activePath || 'Current file',
+        body: 'You have unsaved edits. Save before opening the next file?',
+        actions: [
+          { label: 'Stay', class: 'btn btn-ghost' },
+          { label: 'Discard & open', class: 'btn btn-danger-soft', onClick: () => openEditorFile(filePath, true) },
+          { label: 'Save & open', class: 'btn btn-primary', icon: 'check', onClick: async () => {
+            const ok = await saveActiveFile();
+            if (ok) openEditorFile(filePath, true);
+          } },
+        ],
+      });
+      return;
+    }
+    const swSeq = state.switchSeq;
+    const rSeq = ++fileReadSeq;
     try {
       const data = await api('GET', `/api/files/read?path=${encodeURIComponent(filePath)}`);
+      if (swSeq !== state.switchSeq || rSeq !== fileReadSeq) return;
       filesState.activePath = data.path;
       filesState.lang = data.lang || 'text';
       filesState.editable = Boolean(data.editable);
@@ -5158,16 +7330,18 @@
   }
 
   async function saveActiveFile() {
-    if (!filesState.activePath || !filesState.editable) return;
+    if (!filesState.activePath || !filesState.editable) return false;
     const ta = $('#files-textarea');
-    if (!ta) return;
+    if (!ta) return false;
     try {
       await api('PUT', '/api/files/write', { path: filesState.activePath, content: ta.value });
       filesState.original = ta.value;
       updateFilesEditorView();
       toast(`Saved ${filesState.activePath}`, 'success');
+      return true;
     } catch (err) {
       reportError(err, 'Could not save file');
+      return false;
     }
   }
 
@@ -5199,12 +7373,13 @@
     });
     const filter = $('#files-filter');
     if (filter) filter.addEventListener('input', renderFilesTree);
-    bindClick('#files-refresh', () => loadFilesDir(filesState.dir));
-    bindClick('#files-save-btn', saveActiveFile);
-    bindClick('#files-revert-btn', () => {
+    const on = (sel, fn) => { const n = $(sel); if (n) n.addEventListener('click', fn); };
+    on('#files-refresh', () => loadFilesDir(filesState.dir));
+    on('#files-save-btn', saveActiveFile);
+    on('#files-revert-btn', () => {
       if (ta) { ta.value = filesState.original; updateFilesEditorView(); }
     });
-    bindClick('#files-format-btn', () => {
+    on('#files-format-btn', () => {
       try {
         ta.value = JSON.stringify(JSON.parse(ta.value), null, 2);
         updateFilesEditorView();
@@ -5213,7 +7388,80 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Memory Limit Editor Modal (linked from Overview Memory card)
+  // Interactive Radial Arc Dial Helper (Memory / CPU / Disk limit modals)
+  // ---------------------------------------------------------------------------
+  function buildDialControl({ label, accent = '#34d399', min = 0, max = 100, step = 1, value = 0, unit = '', formatValue, subtext }) {
+    const CIRC = 2 * Math.PI * 50;
+    const ARC = CIRC * 0.75; // 270-degree sleek gauge arc
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 120 120');
+    svg.setAttribute('class', 'dial-svg');
+    const bg = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    bg.setAttribute('cx', '60'); bg.setAttribute('cy', '60'); bg.setAttribute('r', '50');
+    bg.setAttribute('class', 'dial-track');
+    bg.setAttribute('stroke-dasharray', `${ARC} ${CIRC}`);
+    const fg = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    fg.setAttribute('cx', '60'); fg.setAttribute('cy', '60'); fg.setAttribute('r', '50');
+    fg.setAttribute('class', 'dial-fill');
+    fg.setAttribute('stroke', accent);
+    svg.append(bg, fg);
+
+    const valEl = el('div', { class: 'dial-value' });
+    const subEl = el('div', { class: 'dial-sub' }, subtext || label);
+    const dialWrap = el('div', { class: 'dial-ring' }, svg, el('div', { class: 'dial-center' }, valEl, subEl));
+
+    const slider = el('input', {
+      type: 'range', class: 'dial-slider',
+      min: String(min), max: String(max), step: String(step), value: String(value),
+      style: `--dial-accent:${accent}`,
+    });
+
+    const numInput = el('input', {
+      class: 'input input-sm dial-num', type: 'number',
+      min: String(min), max: String(max), step: String(step), value: String(value),
+    });
+
+    const updateVisual = (vRaw) => {
+      const v = Number(vRaw) || 0;
+      const clamped = Math.max(min, Math.min(max, v));
+      const isZeroUnlim = v <= 0 && min === 0;
+      const thumbPct = max > min ? (clamped - min) / (max - min) : 0;
+      const fillLen = isZeroUnlim ? 0 : Math.max(0, Math.min(ARC, thumbPct * ARC));
+      fg.setAttribute('stroke-dasharray', `${fillLen} ${CIRC}`);
+      fg.setAttribute('opacity', isZeroUnlim ? '0.28' : '1');
+      valEl.textContent = formatValue ? formatValue(v) : `${v}${unit}`;
+      slider.style.setProperty('--dial-pct', `${Math.round(Math.max(0, Math.min(100, thumbPct * 100)))}%`);
+    };
+
+    slider.addEventListener('input', () => { numInput.value = slider.value; updateVisual(slider.value); });
+    numInput.addEventListener('input', () => {
+      const v = Number(numInput.value) || 0;
+      slider.value = String(Math.max(min, Math.min(max, v)));
+      updateVisual(v);
+    });
+    updateVisual(value);
+
+    const setValue = (v) => {
+      numInput.value = String(v);
+      slider.value = String(Math.max(min, Math.min(max, Number(v) || 0)));
+      updateVisual(v);
+    };
+
+    const node = el('div', { class: 'dial-card' },
+      dialWrap,
+      el('div', { class: 'dial-controls' },
+        el('div', { class: 'dial-label-row' },
+          el('span', { class: 'dial-lbl' }, label),
+          el('div', { class: 'dial-input-wrap' }, numInput, unit ? el('span', { class: 'dial-unit' }, unit) : null)
+        ),
+        slider
+      )
+    );
+    return { el: node, input: numInput, slider, setValue, getValue: () => Number(numInput.value) || 0 };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Memory Limit Editor Modal (linked from Overview Memory card — RAM ONLY!)
   // ---------------------------------------------------------------------------
   async function openMemoryLimitModal() {
     let info;
@@ -5223,58 +7471,209 @@
       reportError(err, 'Could not load memory info');
       return;
     }
-    const hostTotalGb = Math.max(1, Math.round(info.hostTotalBytes / (1024 ** 3)));
+    const hostTotalGb = Math.max(2, Math.round(info.hostTotalBytes / (1024 ** 3)));
     const hostFreeGb = (info.hostFreeBytes / (1024 ** 3)).toFixed(1);
     const curLimitMb = info.containerLimitBytes ? Math.round(info.containerLimitBytes / (1024 * 1024)) : 0;
-    const curLimitGb = curLimitMb ? (curLimitMb / 1024).toFixed(1) : 'Unlimited';
     const curJvmMb = info.configuredJvmMb || (curLimitMb ? Math.max(1024, curLimitMb - 1024) : 4096);
 
-    const limitInput = el('input', { class: 'input', type: 'number', min: '0', max: String(hostTotalGb * 1024), step: '512', value: String(curLimitMb) });
-    const slider = el('input', { type: 'range', min: '1024', max: String(hostTotalGb * 1024), step: '512', value: String(curLimitMb || Math.min(8192, hostTotalGb * 512)), class: 'icon-crop-slider', style: 'width:100%' });
-    const jvmInput = el('input', { class: 'input', type: 'number', min: '512', max: String(hostTotalGb * 1024), step: '512', value: String(curJvmMb) });
-    slider.addEventListener('input', () => { limitInput.value = slider.value; });
-    limitInput.addEventListener('input', () => { if (Number(limitInput.value) >= 1024) slider.value = limitInput.value; });
+    const ramDial = buildDialControl({
+      label: 'Container RAM limit',
+      subtext: `of ${hostTotalGb} GB host`,
+      accent: '#34d399',
+      min: 0,
+      max: hostTotalGb * 1024,
+      step: 512,
+      value: curLimitMb,
+      unit: 'MB',
+      formatValue: (v) => (v <= 0 ? 'Unlim' : `${(v / 1024).toFixed(v % 1024 === 0 ? 0 : 1)}G`),
+    });
+    const jvmDial = buildDialControl({
+      label: 'Minecraft JVM heap (-Xmx)',
+      subtext: 'restart to apply',
+      accent: '#a78bfa',
+      min: 512,
+      max: hostTotalGb * 1024,
+      step: 512,
+      value: curJvmMb,
+      unit: 'MB',
+      formatValue: (v) => `${(v / 1024).toFixed(v % 1024 === 0 ? 0 : 1)}G`,
+    });
 
-    const presets = el('div', { class: 'inline-actions', style: 'margin:0' });
+    const presets = el('div', { class: 'dial-presets' });
+    presets.append(btn('Unlimited', 'dial-preset-btn', {
+      onClick: () => { ramDial.setValue(0); },
+    }));
     for (const gb of [2, 4, 6, 8, 12, 16]) {
       if (gb > hostTotalGb) continue;
-      presets.append(btn(`${gb} GB`, 'btn btn-secondary btn-sm', {
+      presets.append(btn(`${gb} GB`, 'dial-preset-btn', {
         onClick: () => {
-          limitInput.value = String(gb * 1024);
-          slider.value = String(gb * 1024);
-          jvmInput.value = String(Math.max(1024, (gb - 1) * 1024));
+          ramDial.setValue(gb * 1024);
+          jvmDial.setValue(Math.max(1024, (gb - 1) * 1024));
         },
       }));
     }
 
     const body = el('div', { class: 'stack-sm' },
       el('div', { class: 'mem-summary-strip' },
-        el('div', {}, el('span', {}, 'Host RAM'), el('strong', {}, `${hostTotalGb} GB total (${hostFreeGb} GB free)`)),
-        el('div', {}, el('span', {}, 'Current limit'), el('strong', {}, curLimitGb === 'Unlimited' ? 'Unlimited' : `${curLimitGb} GB`)),
+        el('div', {}, el('span', {}, 'Host RAM'), el('strong', {}, `${hostTotalGb} GB`)),
+        el('div', {}, el('span', {}, 'Available'), el('strong', {}, `${hostFreeGb} GB free`)),
         el('div', {}, el('span', {}, 'Used now'), el('strong', {}, fmtBytes(info.usedBytes || 0)))
       ),
       presets,
-      el('label', { class: 'field' }, el('span', {}, 'Container memory limit (MB, 0 = unlimited)'), limitInput, slider),
-      el('label', { class: 'field' }, el('span', {}, 'Java heap limit -Xmx (MB, applies on MC restart)'), jvmInput),
-      !info.canUpdateContainer ? el('p', { class: 'inline-hint', style: 'margin:0' }, 'Docker container limit updates require socket proxy access; JVM heap config still saves.') : null
+      ramDial.el,
+      jvmDial.el,
+      !info.canUpdateContainer ? el('p', { class: 'inline-hint', style: 'margin:0' }, 'Docker socket proxy access is needed for live RAM limits; JVM heap still saves.') : null
     );
 
     openModal({
-      title: 'Server Memory Limits',
-      subtitle: 'Adjust container RAM live and configure Minecraft JVM heap',
+      title: 'Memory Limits',
+      subtitle: 'Tune container RAM live and configure Minecraft JVM heap',
       body,
       actions: [
         { label: 'Cancel', class: 'btn btn-ghost' },
         {
-          label: 'Apply limits',
+          label: 'Apply memory',
           class: 'btn btn-primary',
           icon: 'check',
           onClick: async () => {
-            const limitMb = Number(limitInput.value) || 0;
-            const jvmMaxMb = Number(jvmInput.value) || null;
+            const limitMb = ramDial.getValue();
+            const jvmMaxMb = jvmDial.getValue() || null;
+            if (limitMb > 0 && jvmMaxMb && jvmMaxMb >= limitMb) {
+              throw new Error(`JVM heap (${(jvmMaxMb / 1024).toFixed(1)} GB) must be smaller than Container RAM (${(limitMb / 1024).toFixed(1)} GB) to avoid OOM crashes.`);
+            }
             const res = await api('POST', '/api/resources', { limitMb, jvmMaxMb });
-            toast(res && res.restartRequired ? 'Container limit updated live. Restart MC to apply new -Xmx.' : 'Memory limits updated', res && res.restartRequired ? 'warn' : 'success', 5000);
+            toast(res && res.restartRequired ? 'Container RAM updated live. Restart MC to apply new -Xmx.' : 'Memory limits updated', res && res.restartRequired ? 'warn' : 'success', 5000);
             refreshStatus();
+          },
+        },
+      ],
+    });
+  }
+
+  async function openCpuLimitModal() {
+    let info;
+    try {
+      info = await api('GET', '/api/resources');
+    } catch (err) {
+      reportError(err, 'Could not load CPU info');
+      return;
+    }
+    const maxCpus = Math.max(1, Number(info.cpuCount) || 4);
+    const curCpu = Number(info.containerCpuLimit) || 0;
+    const cpuDial = buildDialControl({
+      label: 'CPU core quota',
+      subtext: `of ${maxCpus} cores`,
+      accent: '#38bdf8',
+      min: 0,
+      max: maxCpus,
+      step: 0.5,
+      value: curCpu,
+      unit: 'cores',
+      formatValue: (v) => (v <= 0 ? 'All' : `${v}`),
+    });
+
+    const presets = el('div', { class: 'dial-presets' });
+    for (const c of [0, 1, 2, 4, 6, 8]) {
+      if (c > maxCpus) continue;
+      presets.append(btn(c === 0 ? 'Unlimited' : `${c} core${c === 1 ? '' : 's'}`, 'dial-preset-btn', {
+        onClick: () => cpuDial.setValue(c),
+      }));
+    }
+    openModal({
+      title: 'CPU Core Limit',
+      subtitle: 'Adjust container CPU quota live without restarting Minecraft',
+      body: el('div', { class: 'stack-sm' },
+        el('div', { class: 'mem-summary-strip' },
+          el('div', {}, el('span', {}, 'Host CPUs'), el('strong', {}, `${maxCpus} cores`)),
+          el('div', {}, el('span', {}, 'Current limit'), el('strong', {}, curCpu > 0 ? `${curCpu} cores` : 'Unlimited'))
+        ),
+        presets,
+        cpuDial.el,
+        !info.canUpdateContainer ? el('p', { class: 'inline-hint', style: 'margin:0' }, 'Docker socket proxy access is required to change container CPU limits.') : null
+      ),
+      actions: [
+        { label: 'Cancel', class: 'btn btn-ghost' },
+        {
+          label: 'Apply CPU limit',
+          class: 'btn btn-primary',
+          icon: 'check',
+          onClick: async () => {
+            await api('POST', '/api/resources', { cpuCores: cpuDial.getValue() });
+            toast('CPU core limit updated live', 'success');
+            refreshStatus();
+          },
+        },
+      ],
+    });
+  }
+
+  async function openDiskLimitModal() {
+    let st;
+    try {
+      st = await api('GET', '/api/storage');
+    } catch (err) {
+      reportError(err, 'Could not load disk info');
+      return;
+    }
+    const MB = 1024 * 1024;
+    const GB = 1024 * MB;
+    const curServerGb = st.settings && st.settings.storage ? Math.round((Number(st.settings.storage.maxServerBytes) || 0) / MB) / 1024 : 0;
+    const curQuotaGb = st.settings && st.settings.storage ? Math.round((Number(st.settings.storage.backupQuotaBytes) || 0) / MB) / 1024 : 0;
+    const usedBytes = (st.usage && st.usage.totalBytes) || 0;
+    const volFree = (st.usage && st.usage.disk && st.usage.disk.freeBytes) || 0;
+    const volTotal = (st.usage && st.usage.disk && st.usage.disk.totalBytes) || 0;
+    const maxSliderGb = Math.max(50, Math.min(500, Math.ceil((volTotal || 200 * GB) / GB)));
+
+    const srvDial = buildDialControl({
+      label: 'Disk warning line',
+      subtext: 'visual alert only',
+      accent: '#fbbf24',
+      min: 0,
+      max: maxSliderGb,
+      step: 0.1,
+      value: curServerGb,
+      unit: 'GB',
+      formatValue: (v) => (v <= 0 ? 'Off' : `${v}G`),
+    });
+    const bkDial = buildDialControl({
+      label: 'Backup storage quota',
+      subtext: 'storage hard cap',
+      accent: '#fb7185',
+      min: 0,
+      max: Math.min(maxSliderGb, 250),
+      step: 0.1,
+      value: curQuotaGb,
+      unit: 'GB',
+      formatValue: (v) => (v <= 0 ? 'Unlim' : `${v}G`),
+    });
+
+    openModal({
+      title: 'Disk Limits & Quota',
+      subtitle: 'Server warning never blocks actions; backup quota caps stored backups',
+      body: el('div', { class: 'stack-sm' },
+        el('div', { class: 'mem-summary-strip' },
+          el('div', {}, el('span', {}, 'Server folder'), el('strong', {}, fmtBytes(usedBytes))),
+          el('div', {}, el('span', {}, 'Host free'), el('strong', {}, volTotal ? fmtBytes(volFree) : '—'))
+        ),
+        srvDial.el,
+        bkDial.el
+      ),
+      actions: [
+        { label: 'Cancel', class: 'btn btn-ghost' },
+        {
+          label: 'Save disk limits',
+          class: 'btn btn-primary',
+          icon: 'check',
+          onClick: async () => {
+            await api('PUT', '/api/storage/settings', {
+              storage: {
+                maxServerBytes: Math.round(srvDial.getValue() * GB),
+                backupQuotaBytes: Math.round(bkDial.getValue() * GB),
+              },
+            });
+            toast('Disk limits saved', 'success');
+            refreshStatus();
+            if (state.view === 'backups' || state.view === 'settings') loadBackups();
           },
         },
       ],
@@ -5286,25 +7685,39 @@
   // ---------------------------------------------------------------------------
   async function loadBackups() {
     if (state.backupsLoading) return;
+    const swSeq = state.switchSeq;
     state.backupsLoading = true;
     try {
       const [b, s] = await Promise.all([api('GET', '/api/backups'), api('GET', '/api/storage')]);
+      if (swSeq !== state.switchSeq) return;
       state.backups = b;
       state.storage = s;
       state.storageDraft = { ...s.settings.storage };
       renderBackups();
-      renderStorageForm();
+      renderStorageForm(true);
     } catch (err) {
-      if (state.view === 'backups') reportError(err, 'Failed to load backups');
+      if (swSeq === state.switchSeq && state.view === 'backups') reportError(err, 'Failed to load backups');
     } finally {
-      state.backupsLoading = false;
+      if (swSeq === state.switchSeq) state.backupsLoading = false;
     }
   }
 
-  function confirmBackupRestore(b) {
-    const content = el('div', {},
-      el('p', {}, `Restore the ${b.type === 'full' ? 'full server' : 'world'} backup from ${fmtDate(b.createdAt)} (${fmtBytes(b.sizeBytes)})?`),
-      el('p', {}, 'The server is stopped before restoring and a safety backup of the current state is created automatically. Files included in this backup are replaced.')
+  async function confirmBackupRestore(b) {
+    let preview = null;
+    try { preview = await api('GET', `/api/backups/${encodeURIComponent(b.id)}/preview`); } catch { /* fallback */ }
+    const content = el('div', { class: 'stack-sm' },
+      el('p', {}, `Restore the ${b.type === 'full' ? 'full server' : 'world'} backup from ${fmtDateTime(b.createdAt)} (${fmtBytes(b.sizeBytes)})?`),
+      preview ? el('div', { class: 'backup-preview-box' },
+        el('div', { class: 'bp-col' },
+          el('strong', { class: 'bp-rep' }, 'Will replace'),
+          el('ul', {}, ...(preview.replaces || []).map((x) => el('li', {}, x)))
+        ),
+        el('div', { class: 'bp-col' },
+          el('strong', { class: 'bp-keep' }, 'Will keep untouched'),
+          el('ul', {}, ...(preview.keeps || []).map((x) => el('li', {}, x)))
+        )
+      ) : null,
+      el('p', { class: 'inline-hint', style: 'margin:0' }, 'A safety backup of the current state is created automatically before restoring.')
     );
     openModal({
       title: `Restore backup ${b.id}`,
@@ -5344,37 +7757,77 @@
     if (quota) {
       const q = Number(B.quotaBytes || 0);
       const pct = q > 0 ? Math.min(100, Math.round(((B.totalBytes || 0) / q) * 100)) : 0;
+      const R = B.restic || {};
       quota.replaceChildren();
       quota.append(
         el('div', { class: 'quota-head' },
-          el('span', {}, `Backup storage: ${fmtBytes(B.totalBytes || 0)}${q > 0 ? ` of ${fmtBytes(q)}` : ' (unlimited)'}`),
+          el('span', {}, `Backup storage (deduplicated): ${fmtBytes(B.totalBytes || 0)}${q > 0 ? ` of ${fmtBytes(q)}` : ' (unlimited)'}`),
           el('span', { class: 'quota-meta' }, `Max ${B.maxBackups || S.settings.storage.maxBackups} backups`)
         ),
         el('div', { class: 'bar' }, el('div', { class: `bar-fill ${q > 0 && pct > 88 ? 'bar-rose' : 'bar-emerald'}`, style: `width:${pct}%` }))
       );
+      if (R.initialized && R.logicalBytes > 0) {
+        quota.append(el('div', { class: 'restic-stats-row' },
+          el('span', {}, `Deduplicated on disk: ${fmtBytes(R.rawBytes)}`),
+          el('span', {}, `Logical total: ${fmtBytes(R.logicalBytes)}`),
+          el('span', { class: 'restic-saved' }, `Saved ${fmtBytes(R.savedBytes)} (${R.savedPct}%)`)
+        ));
+      }
+      if ((B.legacyCount || 0) > 0) {
+        quota.append(el('div', { class: 'restic-migrate-banner' },
+          el('span', {}, `${B.legacyCount} older .tar.gz archive${B.legacyCount === 1 ? '' : 's'} can be upgraded for deduplication & ZIP downloads.`),
+          btn('Upgrade backups', 'btn btn-primary btn-sm', {
+            icon: 'restart',
+            disabled: jobRunning(),
+            onClick: async () => {
+              try {
+                const res = await api('POST', '/api/backups/migrate-restic', {});
+                if (res && res.job) handleJobUpdate(res.job);
+                toast('Upgrading older backups…', 'info', 3500);
+              } catch (err) { reportError(err, 'Could not start migration'); }
+            },
+          })
+        ));
+      }
     }
     list.replaceChildren();
     if (empty) empty.classList.toggle('hidden', backups.length > 0);
     for (const b of backups) {
-      const kindBadge = el('span', { class: `badge ${b.type === 'full' ? 'badge-info' : 'badge-success'}` }, b.composite ? 'Full (Snapshot + World)' : (b.type === 'full' ? 'Full server' : 'World'));
+      const kindBadge = el('span', { class: `badge ${b.type === 'full' ? 'badge-info' : 'badge-success'}` }, b.type === 'full' ? 'Full' : 'World');
       const title = el('div', { class: 'backup-title' },
         kindBadge,
         el('strong', {}, b.label || b.id),
+        b.engine === 'legacy' ? el('span', { class: 'badge badge-warn' }, 'Legacy') : null,
         b.auto ? el('span', { class: 'badge badge-muted' }, 'Auto') : null
       );
+      const sizeText = b.engine === 'restic'
+        ? `+${fmtBytes(b.sizeBytes)} delta${b.originalBytes ? ` (${fmtBytes(b.originalBytes)} full)` : ''}`
+        : fmtBytes(b.sizeBytes);
       const meta = el('div', { class: 'backup-meta' },
-        el('span', {}, fmtDate(b.createdAt)),
-        el('span', {}, fmtBytes(b.sizeBytes)),
+        el('span', {}, fmtDateTime(b.createdAt)),
+        el('span', {}, sizeText),
         b.fileCount ? el('span', {}, `${b.fileCount} files`) : null,
         b.mcVersion ? el('span', {}, `${b.loader || ''} ${b.mcVersion}`.trim()) : null,
         b.composite && b.snapshotId ? el('span', {}, `Snap: ${b.snapshotId.slice(0, 14)}…`) : null
       );
       const actions = el('div', { class: 'backup-actions' });
-      const dl = el('a', { class: 'btn btn-secondary btn-sm', href: scopePath(`/api/backups/${encodeURIComponent(b.id)}/download`), download: `${b.id}${b.composite ? '-world' : ''}.tar.gz` }, b.composite ? 'World .tar.gz' : 'Download');
+      if (b.engine === 'restic') {
+        actions.append(btn('Browse', 'btn btn-ghost btn-sm', {
+          icon: 'folder',
+          onClick: () => openSnapshotBrowser('backups', b.id, b.label || b.id),
+        }));
+      }
+      const isResticFull = b.engine === 'restic' && Boolean(b.fullResticId);
+      const dlExt = b.engine === 'restic' ? 'zip' : 'tar.gz';
+      const dlLabel = b.engine === 'restic'
+        ? (isResticFull ? 'ZIP' : (b.composite ? 'World ZIP' : 'ZIP'))
+        : (b.composite ? 'World .tar.gz' : '.tar.gz');
+      const dl = el('a', { class: 'btn btn-secondary btn-sm', href: scopePath(`/api/backups/${encodeURIComponent(b.id)}/download`), download: `${b.id}${b.composite && !isResticFull ? '-world' : ''}.${dlExt}` }, dlLabel);
       dl.prepend(el('span', { class: 'btn-icon', html: iconHtml('download') }));
       actions.append(dl);
       if (b.composite && b.snapshotId) {
-        const snapDl = el('a', { class: 'btn btn-secondary btn-sm', href: scopePath(`/api/snapshots/${encodeURIComponent(b.snapshotId)}/download`), download: `${b.snapshotId}.tar.gz` }, 'Snapshot .tar.gz');
+        const snapExt = b.engine === 'restic' ? 'zip' : 'tar.gz';
+        const snapDl = el('a', { class: 'btn btn-secondary btn-sm', href: scopePath(`/api/snapshots/${encodeURIComponent(b.snapshotId)}/download`), download: `${b.snapshotId}.${snapExt}` }, `Snap .${snapExt}`);
         snapDl.prepend(el('span', { class: 'btn-icon', html: iconHtml('download') }));
         actions.append(snapDl);
       }
@@ -5447,16 +7900,18 @@
     if (form.children.length && !force) return;
     const s = S.settings.storage;
     const MB = 1024 * 1024;
+    const GB = 1024 * MB;
     form.replaceChildren();
     const field = (label, input, hint) => el('label', { class: 'field' }, el('span', {}, label), input, hint ? el('small', { class: 'field-hint' }, hint) : null);
     const num = (id, value, min, max, step = '1') => el('input', { class: 'input', id, type: 'number', min: String(min), max: String(max), step, value: String(value) });
     const mb = (bytes) => Math.round((Number(bytes) || 0) / MB);
+    const gb = (bytes) => Math.round(((Number(bytes) || 0) / GB) * 10) / 10;
     const grid = el('div', { class: 'form-grid' });
     grid.append(
-      field('Backup quota (MB, 0 = unlimited)', num('st-backup-quota', mb(s.backupQuotaBytes), 0, 1048576), 'Oldest backups are pruned when this is exceeded.'),
+      field('Backup quota (GB, 0 = unlimited)', num('st-backup-quota', gb(s.backupQuotaBytes), 0, 1024, '0.1'), 'Oldest backups are pruned when this is exceeded.'),
       field('Maximum backups kept', num('st-max-backups', s.maxBackups, 1, 500)),
       field('Max upload / mod size (MB)', num('st-max-upload', mb(s.maxUploadBytes), 1, 51200), 'Applies to mod installs and imports.'),
-      field('Max server folder size (MB, 0 = unlimited)', num('st-max-server', mb(s.maxServerBytes), 0, 1048576), 'Blocks backups/imports when the server folder is already this large.'),
+      field('Max server folder size (GB, 0 = unlimited)', num('st-max-server', gb(s.maxServerBytes), 0, 1024, '0.1'), 'Alert threshold (non-blocking) — 80% striped zone + 100% line.'),
       field('Auto-backup interval (hours)', num('st-auto-hours', s.autoBackupIntervalHours, 1, 720)),
       (() => {
         const sel = el('select', { class: 'select', id: 'st-auto-kind' });
@@ -5469,9 +7924,13 @@
     );
     const autoInput = el('input', { type: 'checkbox', id: 'st-auto-enabled' });
     autoInput.checked = Boolean(s.autoBackupEnabled);
+    const skipIdleInput = el('input', { type: 'checkbox', id: 'st-auto-skip-idle' });
+    skipIdleInput.checked = Boolean(s.autoBackupSkipIfIdle);
     form.append(
       el('label', { class: 'toggle-row settings-toggle' }, autoInput, el('span', { class: 'toggle-ui' }),
-        el('span', {}, el('strong', {}, 'Scheduled backups'), el('small', {}, S.schedule && S.schedule.nextRunAt && s.autoBackupEnabled ? `Next run: ${fmtDate(S.schedule.nextRunAt)}` : 'Automatically snapshot the server on a timer.'))),
+        el('span', {}, el('strong', {}, 'Scheduled backups'), el('small', {}, S.schedule && S.schedule.nextRunAt && s.autoBackupEnabled ? `Next run: ${fmtDateTime(S.schedule.nextRunAt)}` : 'Automatically back up on a timer.'))),
+      el('label', { class: 'toggle-row settings-toggle' }, skipIdleInput, el('span', { class: 'toggle-ui' }),
+        el('span', {}, el('strong', {}, 'Skip backup if idle'), el('small', {}, 'Skip scheduled snapshots when no players joined since the last backup.'))),
       grid,
       el('div', { class: 'inline-actions' },
         el('button', { class: 'btn btn-primary', type: 'submit' }, el('span', { class: 'btn-icon', html: iconHtml('check') }), el('span', {}, 'Save storage settings')),
@@ -5483,15 +7942,17 @@
   async function saveStorageSettings(e) {
     e.preventDefault();
     const MB = 1024 * 1024;
+    const GB = 1024 * MB;
     const numVal = (id) => Number($(`#${id}`)?.value);
     const body = { storage: {
-      backupQuotaBytes: Math.round(numVal('st-backup-quota') * MB),
+      backupQuotaBytes: Math.round(numVal('st-backup-quota') * GB),
       maxBackups: Math.round(numVal('st-max-backups')),
       autoBackupEnabled: Boolean($('#st-auto-enabled')?.checked),
+      autoBackupSkipIfIdle: Boolean($('#st-auto-skip-idle')?.checked),
       autoBackupIntervalHours: Math.round(numVal('st-auto-hours')),
       autoBackupKind: $('#st-auto-kind')?.value || 'world',
       maxUploadBytes: Math.round(numVal('st-max-upload') * MB),
-      maxServerBytes: Math.round(numVal('st-max-server') * MB),
+      maxServerBytes: Math.round(numVal('st-max-server') * GB),
       tempRetentionHours: Math.round(numVal('st-temp-retention')),
       logRetentionDays: Math.round(numVal('st-log-retention')),
     } };
@@ -5570,7 +8031,9 @@
     if (button) button.disabled = true;
     if (progress) progress.textContent = 'Starting upload…';
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', scopePath(`/api/import?replace=${replace ? '1' : '0'}`));
+    const targetUrl = scopePath(`/api/import?replace=${replace ? '1' : '0'}`);
+    const isFleetCall = targetUrl.startsWith('/api/fleet/');
+    xhr.open('POST', targetUrl);
     xhr.setRequestHeader('X-CSRF-Token', state.csrf);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = (ev) => {
@@ -5592,6 +8055,13 @@
       let data = null;
       try { data = JSON.parse(xhr.responseText); } catch { data = null; }
       if (xhr.status === 401) {
+        if (isFleetCall && data && data.fleetAuthRequired) {
+          state.remoteAuthNeeded = true;
+          state.activeConnState = 'auth_required';
+          updateFleetAuthGate();
+          toast(data.error || 'Sign in to this server to continue', 'warn');
+          return;
+        }
         handleSessionExpired();
         return;
       }
@@ -5610,6 +8080,11 @@
       state.jobLogOpen = true;
       if (state.job && state.job.status === 'running') renderJob();
     };
+    xhr.onabort = () => {
+      if (button) button.disabled = false;
+      if (progress) progress.textContent = '';
+      toast('Upload cancelled', 'info');
+    };
     xhr.send(file);
   }
 
@@ -5622,6 +8097,10 @@
     const st = srv ? srv.state : 'stopped';
     const busy = state.serverBusy || jobRunning();
     const setDisabled = (sel, v) => { const n = $(sel); if (n) n.disabled = v; };
+    for (const id of ['#btn-start', '#btn-restart', '#btn-stop']) {
+      const b = $(id);
+      if (b) b.title = '';
+    }
     setDisabled('#btn-start', busy || alive || st === 'starting' || st === 'stopping');
     setDisabled('#btn-stop', busy || !alive);
     setDisabled('#btn-restart', busy || !alive);
@@ -5674,14 +8153,73 @@
     }
   }
 
-  function setView(view) {
+  function updateLocationHash(view, subTab, replace = false) {
+    try {
+      const hash = view === 'settings' && subTab ? `#settings/${subTab}` : `#${view}`;
+      if (location.hash === hash) return;
+      if (replace) history.replaceState({ view, subTab }, '', hash);
+      else history.pushState({ view, subTab }, '', hash);
+    } catch { /* ignore */ }
+  }
+
+  function applyHashRoute() {
+    const raw = String(location.hash || '').replace(/^#/, '');
+    if (!raw) return false;
+    const [v, sub] = raw.split('/');
+    if (v === 'settings' && sub === 'storage') {
+      setView('backups', { fromHistory: true, force: true });
+      return true;
+    }
+    if (v === 'settings' && sub) state.settingsTab = sub;
+    if (VIEW_META[v] || v === 'config') {
+      setView(v, { fromHistory: true, force: true });
+      return true;
+    }
+    return false;
+  }
+
+  function setView(view, opts = {}) {
     if (view === 'config') { view = 'settings'; state.settingsTab = 'server'; }
     if (!VIEW_META[view]) view = 'servers';
+    // Warn before leaving a view with unsaved settings/file edits
+    if (!opts.force && state.view && state.view !== view) {
+      if ((state.view === 'settings' && isConfigDirty()) || (state.view === 'files' && isFilesDirty())) {
+        openModal({
+          title: 'Unsaved changes',
+          subtitle: 'You have unsaved edits on this page',
+          body: el('p', { style: 'margin:0;color:var(--text-2)' }, 'Save your changes before leaving, or discard them to continue.'),
+          actions: [
+            { label: 'Stay', class: 'btn btn-ghost' },
+            { label: 'Discard & leave', class: 'btn btn-danger-soft', onClick: () => {
+              if (state.view === 'settings' && state.config) {
+                state.config.draft = { ...state.config.properties };
+                const rawEl = $('#cfg-raw'); if (rawEl) rawEl.value = state.config.raw || '';
+              }
+              if (state.view === 'files') {
+                const ta = $('#files-textarea'); if (ta) ta.value = filesState.original;
+                updateFilesEditorView();
+              }
+              updateFloatingSaveBar();
+              setView(view, { force: true });
+            } },
+            { label: 'Save & leave', class: 'btn btn-primary', icon: 'check', onClick: async () => {
+              let ok = true;
+              if (state.view === 'settings' && isConfigDirty()) ok = await saveConfig();
+              if (ok && state.view === 'files' && isFilesDirty()) ok = await saveActiveFile();
+              updateFloatingSaveBar();
+              if (ok) setView(view, { force: true });
+            } },
+          ],
+        });
+        return;
+      }
+    }
     if (state.view === 'network' && view !== 'network' && state.addonInstances.playit && state.addonInstances.playit.destroy) {
       state.addonInstances.playit.destroy();
       delete state.addonInstances.playit;
     }
     state.view = view;
+    if (!opts.fromHistory) updateLocationHash(view, view === 'settings' ? (state.settingsTab || 'server') : null);
     closeMobileSidebar();
     for (const nav of $$('.nav-item')) nav.classList.toggle('active', nav.dataset.view === view);
     const meta = VIEW_META[view];
@@ -5694,12 +8232,13 @@
     if (view === 'overview') {
       refreshStatus();
       loadOverviewMetrics();
+      loadOverviewNetworkInfo();
+      scrollLogsToBottom('mini');
     } else if (view === 'console') {
       const filter = $('#console-filter');
       setConsoleFilter(filter ? filter.value : '');
       loadConsoleAutocomplete();
-      const out = $('#console-output');
-      if (out) out.scrollTop = out.scrollHeight;
+      scrollLogsToBottom('full');
       const input = $('#console-input');
       if (input) input.focus();
     } else if (view === 'mods') {
@@ -5781,11 +8320,72 @@
     };
     linkActivate('#ov-card-players', () => setView('players'));
     linkActivate('#ov-card-memory', () => openMemoryLimitModal());
-    linkActivate('#ov-card-cpu', () => setView('console'));
-    linkActivate('#ov-card-disk', () => { state.settingsTab = 'storage'; setView('settings'); });
+    linkActivate('#ov-card-cpu', () => openCpuLimitModal());
+    linkActivate('#ov-card-disk', () => openDiskLimitModal());
     linkActivate('#ov-chip-address', () => setView('network'));
+    bindClick('#ov-copy-address', () => {
+      const addr = $('#ov-address') ? $('#ov-address').textContent.trim() : '';
+      if (addr && addr !== '—') copyText(addr);
+    });
     linkActivate('#ov-chip-version', () => setView('version'));
     linkActivate('#ov-chip-tps', () => setView('console'));
+    bindClick('#ov-motd-edit-btn', openOverviewMotdEditor);
+    bindClick('#ov-mc-icon-btn', (e) => {
+      e.stopPropagation();
+      openServerIconEditor();
+    });
+    const ovMcPreview = $('#ov-mc-preview');
+    if (ovMcPreview) {
+      ovMcPreview.addEventListener('click', (e) => {
+        if (e.target.closest('#ov-mc-icon-btn')) return;
+        openOverviewMotdEditor();
+      });
+      ovMcPreview.addEventListener('keydown', (e) => {
+        if (e.target !== ovMcPreview) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openOverviewMotdEditor();
+        }
+      });
+    }
+
+    // Browser Back / Forward navigation & unsaved tab-close guard
+    window.addEventListener('popstate', () => {
+      if (!state.user) return;
+      if ((isConfigDirty() || isFilesDirty())) {
+        const curHash = state.view === 'settings' ? `#settings/${state.settingsTab || 'server'}` : `#${state.view}`;
+        if (location.hash !== curHash) {
+          history.pushState({ view: state.view, subTab: state.settingsTab }, '', curHash);
+          toast('Save or discard your edits before navigating away.', 'warn');
+          return;
+        }
+      }
+      applyHashRoute();
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (isConfigDirty() || isFilesDirty()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+    const cfgRaw = $('#cfg-raw');
+    if (cfgRaw) cfgRaw.addEventListener('input', updateFloatingSaveBar);
+    bindClick('#floating-save-btn', async () => {
+      if (isFilesDirty() && (state.view === 'files' || !isConfigDirty())) await saveActiveFile();
+      else if (isConfigDirty()) await saveConfig();
+      updateFloatingSaveBar();
+    });
+    bindClick('#floating-discard-btn', () => {
+      if (isFilesDirty() && (state.view === 'files' || !isConfigDirty())) {
+        const ta = $('#files-textarea'); if (ta) ta.value = filesState.original;
+        updateFilesEditorView();
+      } else if (isConfigDirty() && state.config) {
+        state.config.draft = { ...state.config.properties };
+        const rawEl = $('#cfg-raw'); if (rawEl) rawEl.value = state.config.raw || '';
+        renderConfig();
+      }
+      updateFloatingSaveBar();
+    });
 
     // Console
     const consoleForm = $('#console-form');
@@ -5794,8 +8394,11 @@
         e.preventDefault();
         const input = $('#console-input');
         if (!input) return;
-        const cmd = input.value.trim();
+        const cmd = input.value.replace(/^\/+/, '').trim().replace(/\s+/g, ' ');
         if (!cmd) return;
+        consoleAcListOpen = false;
+        const b = $('#console-autocomplete'); if (b) b.classList.add('hidden');
+        updateConsoleGhost('', []);
         if (!(await submitConsoleCommand(cmd))) return;
         input.value = '';
         state.cmdIdx = -1;
@@ -5803,25 +8406,71 @@
     }
     const consoleInput = $('#console-input');
     if (consoleInput) {
-      consoleInput.addEventListener('input', () => { consoleAcIdx = 0; renderConsoleAutocomplete(); });
+      consoleInput.addEventListener('input', () => {
+        consoleAcIdx = 0;
+        consoleAcListOpen = false;
+        renderConsoleAutocomplete(false);
+      });
       consoleInput.addEventListener('blur', () => {
-        setTimeout(() => { const b = $('#console-autocomplete'); if (b) b.classList.add('hidden'); }, 120);
+        setTimeout(() => {
+          consoleAcListOpen = false;
+          const b = $('#console-autocomplete'); if (b) b.classList.add('hidden');
+          updateConsoleGhost('', []);
+        }, 120);
       });
       consoleInput.addEventListener('keydown', (e) => {
         const acBox = $('#console-autocomplete');
         const acOpen = acBox && !acBox.classList.contains('hidden') && acBox.children.length > 0;
         if (e.key === 'Tab') {
           const items = getConsoleSuggestions(consoleInput.value);
-          if (items.length) {
-            e.preventDefault();
-            const pick = items[Math.max(0, Math.min(consoleAcIdx, items.length - 1))];
-            consoleInput.value = pick.insert;
-            renderConsoleAutocomplete();
+          if (!items.length) return;
+          e.preventDefault();
+          if (items.length === 1) {
+            const pick = items[0];
+            consoleInput.value = pick.insert + (pick.trailingSpace ? ' ' : '');
+            consoleAcListOpen = false;
+            renderConsoleAutocomplete(false);
+            return;
           }
+          // Multiple matches: first Tab fills common prefix & reveals list; subsequent Tab cycles!
+          if (!acOpen) {
+            const cp = commonPrefix(items.map((i) => i.insert));
+            const hadSlash = consoleInput.value.trimStart().startsWith('/');
+            const cleanCur = consoleInput.value.replace(/^\/+/, '').trim().replace(/\s+/g, ' ');
+            if (cp && cp.length > cleanCur.length) {
+              consoleInput.value = (hadSlash ? '/' : '') + cp;
+              consoleAcIdx = 0;
+            }
+            renderConsoleAutocomplete(true);
+          } else {
+            consoleAcIdx = (consoleAcIdx + 1) % items.length;
+            renderConsoleAutocomplete(true);
+          }
+          return;
+        }
+        if (e.key === 'Enter') {
+          if (acOpen) {
+            const items = getConsoleSuggestions(consoleInput.value);
+            const pick = items[Math.max(0, Math.min(consoleAcIdx, items.length - 1))];
+            if (pick) {
+              e.preventDefault();
+              const hadSlash = consoleInput.value.trimStart().startsWith('/');
+              consoleInput.value = (hadSlash ? '/' : '') + pick.insert + (pick.trailingSpace ? ' ' : '');
+              consoleAcListOpen = false;
+              acBox.classList.add('hidden');
+              updateConsoleGhost('', []);
+              renderConsoleAutocomplete(false);
+              return;
+            }
+          }
+          consoleAcListOpen = false;
+          if (acBox) acBox.classList.add('hidden');
+          updateConsoleGhost('', []);
           return;
         }
         if (e.key === 'Escape' && acOpen) {
           e.preventDefault();
+          consoleAcListOpen = false;
           acBox.classList.add('hidden');
           return;
         }
@@ -5829,7 +8478,7 @@
           if (acOpen) {
             e.preventDefault();
             consoleAcIdx = (consoleAcIdx - 1 + acBox.children.length) % acBox.children.length;
-            renderConsoleAutocomplete();
+            renderConsoleAutocomplete(true);
             return;
           }
           if (!state.cmdHistory.length) return;
@@ -5841,7 +8490,7 @@
           if (acOpen) {
             e.preventDefault();
             consoleAcIdx = (consoleAcIdx + 1) % acBox.children.length;
-            renderConsoleAutocomplete();
+            renderConsoleAutocomplete(true);
             return;
           }
           if (state.cmdIdx === -1) return;
@@ -5869,9 +8518,30 @@
     const filterInput = $('#console-filter');
     if (filterInput) filterInput.addEventListener('input', () => setConsoleFilter(filterInput.value));
     bindClick('#console-clear', () => {
-      const out = $('#console-output');
-      if (out) out.replaceChildren();
+      state.logs = [];
+      state.consoleCleared = true;
+      renderAllLogs();
+      const mini = $('#ov-console-mini');
+      if (mini) mini.replaceChildren(el('div', { class: 'mini-empty' }, 'Console output will appear here when the server starts.'));
+      toast('Console cleared', 'info', 1800);
     });
+    bindClick('#console-download', () => {
+      const txt = state.logs.map((l) => `[${fmtTime(l.t || Date.now())}] ${l.line || ''}`).join('\n');
+      const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${state.activeServerId || 'minecraft'}-console.log`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+    for (const pill of $$('#console-level-pills [data-log-level]')) {
+      pill.addEventListener('click', () => {
+        state.consoleLevel = pill.dataset.logLevel || 'all';
+        for (const p of $$('#console-level-pills [data-log-level]')) p.classList.toggle('active', p === pill);
+        const f = $('#console-filter');
+        setConsoleFilter(f ? f.value : '');
+      });
+    }
 
     // Mods
     bindClick('#mods-tab-browse', () => switchModsTab('browse'));
@@ -5892,8 +8562,41 @@
     if (modLoader) modLoader.addEventListener('change', () => runModSearch(true));
     const modType = $('#mod-type');
     if (modType) modType.addEventListener('change', () => runModSearch(true));
-    const modCat = $('#mod-category');
-    if (modCat) modCat.addEventListener('change', () => runModSearch(true));
+    const modAdvToggle = $('#mod-adv-toggle');
+    const modAdvPanel = $('#mod-adv-panel');
+    if (modAdvToggle && modAdvPanel) {
+      modAdvToggle.addEventListener('click', () => {
+        const isHidden = modAdvPanel.classList.toggle('hidden');
+        modAdvToggle.setAttribute('aria-expanded', String(!isHidden));
+        modAdvToggle.textContent = isHidden ? 'Advanced filters ▾' : 'Advanced filters ▴';
+      });
+    }
+    for (const selId of ['#mod-server-side', '#mod-environment', '#mod-min-downloads', '#mod-license', '#mod-open-source']) {
+      const node = $(selId);
+      if (node) node.addEventListener('change', () => runModSearch(true));
+    }
+    bindClick('#mod-filters-clear', () => {
+      state.search.categories = [];
+      state.search.serverSide = 'compatible';
+      state.search.environment = '';
+      state.search.minDownloads = 0;
+      state.search.license = '';
+      state.search.openSource = false;
+      for (const cb of $$('#mod-category-checks input[type="checkbox"]')) cb.checked = false;
+      if ($('#mod-server-side')) $('#mod-server-side').value = 'compatible';
+      if ($('#mod-environment')) $('#mod-environment').value = '';
+      if ($('#mod-min-downloads')) $('#mod-min-downloads').value = '0';
+      if ($('#mod-license')) $('#mod-license').value = '';
+      if ($('#mod-open-source')) $('#mod-open-source').checked = false;
+      updateModFilterBadge();
+      runModSearch(true);
+    });
+    bindClick('#mod-load-more', () => {
+      const S = state.search;
+      if (S.loading || S.offset + S.limit >= S.total) return;
+      S.offset += S.limit;
+      runModSearch(false, true);
+    });
     const modMc = $('#mod-mc');
     if (modMc) modMc.addEventListener('change', () => runModSearch(true));
     const modPrev = $('#mod-prev');
@@ -5952,8 +8655,9 @@
     const backdrop = $('#sidebar-backdrop');
     if (mobileBtn) mobileBtn.addEventListener('click', () => {
       const sb = $('#sidebar');
-      if (sb) sb.classList.toggle('open');
-      if (backdrop) backdrop.classList.toggle('hidden', !(sb && sb.classList.contains('open')));
+      const open = sb ? sb.classList.toggle('open') : false;
+      mobileBtn.setAttribute('aria-expanded', String(open));
+      if (backdrop) backdrop.classList.toggle('hidden', !open);
     });
     if (backdrop) backdrop.addEventListener('click', closeMobileSidebar);
 
@@ -6009,9 +8713,14 @@
     for (const b of $$('[data-settings-tab]')) {
       b.addEventListener('click', () => switchSettingsTab(b.dataset.settingsTab));
     }
+    bindClick('#sched-add-btn', () => openScheduleModal(null));
+    for (const b of $$('#ov-chart-range [data-metrics-range]')) {
+      b.addEventListener('click', () => loadOverviewMetrics(b.dataset.metricsRange));
+    }
 
     // Multi-server orchestrator
     bindClick('#servers-refresh', () => loadServers());
+    bindClick('#servers-create-btn', openCreateServerWizard);
     bindClick('#servers-stop-others', confirmStopOtherServers);
     bindClick('#fleet-cleanup-btn', confirmCleanupOrphans);
 
@@ -6029,8 +8738,8 @@
     for (const b of $$('#view-players [data-player-action]')) {
       b.addEventListener('click', async () => {
         const act = b.dataset.playerAction;
-        await playerAction(act);
-        if (act === 'whitelist-on' || act === 'whitelist-off') {
+        const ok = await playerAction(act);
+        if (ok && (act === 'whitelist-on' || act === 'whitelist-off')) {
           if (!state.settingsSummary) state.settingsSummary = {};
           state.settingsSummary['white-list'] = act === 'whitelist-on' ? 'true' : 'false';
           renderPlayersView();

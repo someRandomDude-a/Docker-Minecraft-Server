@@ -18,6 +18,8 @@ module.exports = function createPlayitAddon(ctx) {
     onActivity: ctx.onActivity,
   });
 
+  let startTimer = null;
+
   return {
     id: 'playit',
     manager: playit,
@@ -27,7 +29,8 @@ module.exports = function createPlayitAddon(ctx) {
     },
 
     onStart() {
-      setTimeout(async () => {
+      startTimer = setTimeout(async () => {
+        startTimer = null;
         if (ctx.isShuttingDown()) return;
         try {
           const state = await playit.getState();
@@ -41,9 +44,11 @@ module.exports = function createPlayitAddon(ctx) {
           ctx.onActivity(`Playit agent auto-start skipped: ${err.message}`, 'warn');
         }
       }, 1500);
+      if (startTimer.unref) startTimer.unref();
     },
 
     async onShutdown() {
+      if (startTimer) { clearTimeout(startTimer); startTimer = null; }
       try {
         await playit.stopAgent();
       } catch {
@@ -136,7 +141,7 @@ module.exports = function createPlayitAddon(ctx) {
           return true;
         }
         if (sub === 'detach' && method === 'POST') {
-          const result = await playit.detachAccount();
+          const result = await playit.detachAccount(acctId);
           sendJson(res, 200, { ok: true, ...result, status: await playit.getStatus({ refreshAgent: true }) });
           return true;
         }

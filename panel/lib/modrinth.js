@@ -118,6 +118,11 @@ async function fetchProjectsByIds(ids) {
             downloads: p.downloads || 0,
             categories: Array.isArray(p.categories) ? p.categories : [],
           };
+          while (projectCache.size >= 500) {
+            const oldest = projectCache.keys().next().value;
+            if (!oldest) break;
+            projectCache.delete(oldest);
+          }
           projectCache.set(p.id, slim);
           if (slim.slug) projectCache.set(slim.slug, slim);
         }
@@ -144,18 +149,21 @@ async function identifyInstalledMods(serverDir, log = () => {}, timeoutMs = 8000
   const files = await listModFiles(serverDir);
   const existingKeys = new Set(Object.keys(manifest.mods));
   // Drop records for files that no longer exist.
+  let removedAny = false;
   for (const key of existingKeys) {
     if (!files.includes(key)) {
       delete manifest.mods[key];
       existingKeys.delete(key);
+      removedAny = true;
     }
   }
   const unknown = files.filter((f) => !existingKeys.has(f));
-  let changed = existingKeys.size !== Object.keys(manifest.mods).length;
+  let changed = removedAny;
   if (!unknown.length) {
     if (changed) await saveManifest(serverDir, manifest);
     return manifest;
   }
+  if (removedAny) await saveManifest(serverDir, manifest);
 
   const { modsDir } = panelModsPaths(serverDir);
   const byHash = new Map();
@@ -259,7 +267,7 @@ async function search(query) {
   if (loader) facets.push([`categories:${loader}`]);
   if (mc) facets.push([`versions:${mc}`]);
 
-  // Always ensure server compatibility for mods (exclude client-only mods).
+  // Always ensure server compatibility for mods (exclude client-only mods by default).
   const serverOnly = String(query.serverSide || 'compatible').toLowerCase();
   if (projectType === 'mod' && serverOnly !== 'all') {
     if (serverOnly === 'required') {
@@ -273,14 +281,25 @@ async function search(query) {
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter((s) => /^[a-z0-9_-]{1,32}$/.test(s))
-      .slice(0, 8);
+      .slice(0, 12);
     for (const cat of rawCats) facets.push([`categories:${cat}`]);
   }
-  if (String(query.environment || '').toLowerCase() === 'both') {
+  const envFilter = String(query.environment || query.clientSide || '').toLowerCase();
+  if (envFilter === 'both' || envFilter === 'client_and_server') {
     facets.push(['client_side:required', 'client_side:optional']);
-  } else if (String(query.environment || '').toLowerCase() === 'server_only') {
+  } else if (envFilter === 'server_only' || envFilter === 'unsupported') {
     facets.push(['client_side:unsupported']);
   }
+  if (String(query.openSource || '').toLowerCase() === 'true' || query.openSource === '1') {
+    facets.push(['open_source:true']);
+  }
+  if (query.license) {
+    const lic = String(query.license).trim();
+    if (/^[A-Za-z0-9._+-]{1,40}$/.test(lic)) {
+      facets.push([`license:${lic}`]);
+    }
+  }
+  const minDownloads = Math.max(0, parseInt(query.minDownloads, 10) || 0);
 
   const params = new URLSearchParams({
     query: q,
@@ -293,26 +312,42 @@ async function search(query) {
     timeoutMs: 15000,
   });
   if (!data || !Array.isArray(data.hits)) throw httpError(502, 'Invalid Modrinth search response');
+  let hits = data.hits.map((h) => ({
+    projectId: h.project_id,
+    slug: h.slug,
+    title: h.title,
+    description: h.description,
+    author: h.author,
+    iconUrl: h.icon_url || null,
+    categories: Array.isArray(h.display_categories) && h.display_categories.length ? h.display_categories : h.categories || [],
+    downloads: h.downloads || 0,
+    follows: h.follows || 0,
+    serverSide: h.server_side || null,
+    clientSide: h.client_side || null,
+    license: h.license || null,
+    versions: Array.isArray(h.versions) ? h.versions.slice(-5).reverse() : [],
+    projectType: h.project_type || projectType,
+  }));
+  // Defensive filter: never show server-unsupported mods even if an upstream index lag slips through.
+  if (projectType === 'mod' && serverOnly === 'required') {
+    hits = hits.filter((h) => h.serverSide === 'required');
+  } else if (projectType === 'mod' && serverOnly !== 'all') {
+    hits = hits.filter((h) => h.serverSide === 'required' || h.serverSide === 'optional');
+  }
+  if (envFilter === 'server_only' || envFilter === 'unsupported') {
+    hits = hits.filter((h) => h.clientSide === 'unsupported');
+  } else if (envFilter === 'both' || envFilter === 'client_and_server') {
+    hits = hits.filter((h) => h.clientSide === 'required' || h.clientSide === 'optional');
+  }
+  if (minDownloads > 0) {
+    hits = hits.filter((h) => (h.downloads || 0) >= minDownloads);
+  }
   return {
     total: data.total_hits || 0,
     offset,
     limit,
     projectType,
-    hits: data.hits.map((h) => ({
-      projectId: h.project_id,
-      slug: h.slug,
-      title: h.title,
-      description: h.description,
-      author: h.author,
-      iconUrl: h.icon_url || null,
-      categories: Array.isArray(h.display_categories) && h.display_categories.length ? h.display_categories : h.categories || [],
-      downloads: h.downloads || 0,
-      follows: h.follows || 0,
-      serverSide: h.server_side || null,
-      clientSide: h.client_side || null,
-      versions: Array.isArray(h.versions) ? h.versions.slice(-5).reverse() : [],
-      projectType: h.project_type || projectType,
-    })),
+    hits,
   };
 }
 
@@ -531,7 +566,10 @@ async function installMod(serverDir, body, meta, log = () => {}, options = {}) {
       delete manifest.mods[previous.filename];
     }
     for (const [key, rec] of Object.entries(manifest.mods)) {
-      if (key !== filename && rec && rec.projectId === projectId) delete manifest.mods[key];
+      if (key !== filename && rec && rec.projectId === projectId) {
+        await fsp.rm(path.join(modsDir, key), { force: true }).catch(() => {});
+        delete manifest.mods[key];
+      }
     }
     // If swapping an explicitly selected installed mod (even to a different project), remove it now that the new file succeeded.
     if (!item.dependency && body.replaceFilename) {
@@ -567,10 +605,12 @@ async function installMod(serverDir, body, meta, log = () => {}, options = {}) {
       dependency: item.dependency,
     });
 
+    const queuedProjects = new Set();
     for (const dep of version.dependencies || []) {
       if (!dep || dep.dependency_type !== 'required' || !dep.project_id) continue;
       const depProjectId = dep.project_id;
-      if (processedProjects.has(depProjectId)) continue;
+      if (processedProjects.has(depProjectId) || queuedProjects.has(depProjectId)) continue;
+      queuedProjects.add(depProjectId);
       let depVersion = null;
       if (dep.version_id) {
         try {
@@ -592,21 +632,19 @@ async function installMod(serverDir, body, meta, log = () => {}, options = {}) {
         log(`No compatible version found for required dependency ${depProjectId}.`, 'warn');
         continue;
       }
-      if (
-        Array.isArray(depVersion.loaders) &&
-        depVersion.loaders.length &&
-        !depVersion.loaders.includes(loader)
-      ) {
+      const loaderOk = !Array.isArray(depVersion.loaders) || !depVersion.loaders.length || depVersion.loaders.includes(loader);
+      const mcOk = !mc || !Array.isArray(depVersion.game_versions) || !depVersion.game_versions.length || depVersion.game_versions.includes(mc);
+      if (!loaderOk || !mcOk) {
         try {
           const list = await getCompatibleVersions(depProjectId, loader, mc);
           if (list[0]) depVersion = list[0];
           else {
-            skipped.push({ projectId: depProjectId, reason: `No compatible ${loader} version` });
-            log(`Dependency ${depProjectId} does not support ${loader}; skipping.`, 'warn');
+            skipped.push({ projectId: depProjectId, reason: `No compatible ${loader} ${mc} version` });
+            log(`Dependency ${depProjectId} does not support ${loader} ${mc}; skipping.`, 'warn');
             continue;
           }
         } catch {
-          skipped.push({ projectId: depProjectId, reason: `Could not resolve ${loader} version` });
+          skipped.push({ projectId: depProjectId, reason: `Could not resolve ${loader} ${mc} version` });
           continue;
         }
       }
@@ -679,7 +717,8 @@ async function checkModUpdates(serverDir, options = {}) {
   }
   if (!byHash.size) return { updates: [], checked: 0 };
   const loader = options.loader ? normalizeLoader(options.loader) : '';
-  const mc = typeof options.mc === 'string' ? options.mc.trim().slice(0, 40) : '';
+  const mcRaw = typeof options.mc === 'string' ? options.mc.trim().slice(0, 40) : '';
+  const mc = /^[A-Za-z0-9._+~-]{1,40}$/.test(mcRaw) ? mcRaw : '';
   const requestBody = { hashes: [...byHash.keys()], algorithm: 'sha1' };
   if (loader) requestBody.loaders = [loader];
   if (mc) requestBody.game_versions = [mc];
@@ -799,10 +838,17 @@ async function fetchIcon(rawUrl) {
 
 async function stageModpack(serverDir, body, log = () => {}) {
   const projectId = checkModrinthId(String(body.projectId || ''), 'project');
+  const mcFilter = body.mc ? String(body.mc).trim() : undefined;
+  if (mcFilter && !/^[A-Za-z0-9._+~-]{1,64}$/.test(mcFilter)) {
+    throw httpError(400, 'Invalid Minecraft version filter');
+  }
   const version = body.versionId
     ? await getVersion(String(body.versionId))
-    : (await getCompatibleVersions(projectId, body.loader ? normalizeLoader(body.loader) : undefined, body.mc || undefined))[0];
+    : (await getCompatibleVersions(projectId, body.loader ? normalizeLoader(body.loader) : undefined, mcFilter))[0];
   if (!version) throw httpError(404, 'No matching modpack version found');
+  if (version.project_id && version.project_id !== projectId) {
+    throw httpError(400, 'Modpack version does not belong to the requested project');
+  }
   const mrpackFile = (Array.isArray(version.files) ? version.files : []).find((f) => f && f.primary && /\.mrpack$/i.test(f.filename))
     || (Array.isArray(version.files) ? version.files : []).find((f) => f && /\.mrpack$/i.test(f.filename));
   if (!mrpackFile || !mrpackFile.url) throw httpError(400, 'This version does not contain a .mrpack file');
@@ -814,121 +860,213 @@ async function stageModpack(serverDir, body, log = () => {}) {
   const filesRoot = path.join(stageDir, 'files');
   await ensureDir(filesRoot);
 
-  log(`Downloading modpack ${version.name || version.version_number || projectId}…`);
-  const hashes = {};
-  if (mrpackFile.hashes) {
-    if (mrpackFile.hashes.sha512) hashes.sha512 = mrpackFile.hashes.sha512;
-    if (mrpackFile.hashes.sha1) hashes.sha1 = mrpackFile.hashes.sha1;
-  }
-  await downloadToFile(mrpackFile.url, mrpackPath, MODRINTH, {
-    hashes,
-    maxBytes: MAX_MODPACK_BYTES,
-    timeoutMs: 300000,
-  });
-
-  const zip = await ZipReader.open(mrpackPath);
-  let index;
+  // Determine protected world folder (properly parsed via properties.js) and blocked server files
+  let levelName = 'world';
   try {
-    index = await zip.readJson('modrinth.index.json', 8 * 1024 * 1024);
-    if (!index || typeof index !== 'object' || !Array.isArray(index.files)) {
-      throw httpError(400, 'Invalid .mrpack: missing modrinth.index.json');
+    const propsText = await fsp.readFile(path.join(serverDir, 'server.properties'), 'utf8');
+    const parsed = require('./properties').parseProperties(propsText);
+    const rawLevel = parsed && parsed.map && parsed.map['level-name'];
+    if (rawLevel) {
+      const norm = path.posix.normalize(String(rawLevel).replace(/\\/g, '/')).replace(/^\/+|\/+$/g, '').toLowerCase();
+      if (norm && norm !== '.') levelName = norm;
     }
-    // Extract overrides/ and server-overrides/ into staging directory
-    for (const prefix of ['overrides/', 'server-overrides/']) {
-      for (const entryName of zip.list(prefix)) {
-        const rel = safeEntryName(entryName.slice(prefix.length));
-        if (!rel) continue;
-        // Never overwrite panel state or world files from a modpack override
-        if (rel === '.panel' || rel.startsWith('.panel/') || rel === 'world' || rel.startsWith('world/')) continue;
-        if (rel === 'server.properties' || rel === 'eula.txt' || rel === 'ops.json' || rel === 'whitelist.json') continue;
-        const buf = await zip.readBuffer(entryName, 64 * 1024 * 1024);
-        if (!buf) continue;
-        const out = path.join(filesRoot, rel);
-        await ensureDir(path.dirname(out));
-        await fsp.writeFile(out, buf);
-      }
-    }
-  } finally {
-    await zip.close();
-  }
-
-  // Download all server-compatible files into staging directory
-  const downloaded = [];
-  let skippedClientOnly = 0;
-  const packFiles = index.files;
-  for (let i = 0; i < packFiles.length; i++) {
-    const f = packFiles[i];
-    if (!f || !f.path || !Array.isArray(f.downloads) || !f.downloads.length) continue;
-    if (f.env && f.env.server === 'unsupported') {
-      skippedClientOnly++;
-      continue;
-    }
-    const rel = safeEntryName(f.path);
-    if (!rel || rel.startsWith('.panel/') || rel.startsWith('world/')) continue;
-    const url = f.downloads.find((u) => {
-      try { validateModFileUrl(u); return true; } catch { return false; }
-    });
-    if (!url) continue;
-    const dest = path.join(filesRoot, rel);
-    await ensureDir(path.dirname(dest));
-    const fHashes = {};
-    if (f.hashes && f.hashes.sha512) fHashes.sha512 = f.hashes.sha512;
-    else if (f.hashes && f.hashes.sha1) fHashes.sha1 = f.hashes.sha1;
-    if (i % 10 === 0 || i === packFiles.length - 1) {
-      log(`Staging modpack files (${i + 1}/${packFiles.length})…`);
-    }
-    await downloadToFile(url, dest, MODRINTH, {
-      hashes: fHashes,
-      maxBytes: MAX_MOD_BYTES,
-      timeoutMs: 180000,
-    });
-    downloaded.push(rel);
-  }
-
-  // Detect loader & version from dependencies
-  const deps = index.dependencies || {};
-  const mcVersion = deps.minecraft || null;
-  let loader = null;
-  let loaderVersion = null;
-  if (deps['fabric-loader']) { loader = 'fabric'; loaderVersion = deps['fabric-loader']; }
-  else if (deps['neoforge']) { loader = 'neoforge'; loaderVersion = deps['neoforge']; }
-  else if (deps['forge']) { loader = 'forge'; loaderVersion = deps['forge']; }
-  else if (deps['quilt-loader']) { loader = 'quilt'; loaderVersion = deps['quilt-loader']; }
-
-  return {
-    stageDir,
-    filesRoot,
-    name: index.name || version.name || projectId,
-    versionNumber: version.version_number || index.versionId || null,
-    loader,
-    loaderVersion,
-    mcVersion,
-    downloaded,
-    skippedClientOnly,
+  } catch { /* default world */ }
+  const BLOCKED_PACK_FILES = new Set([
+    'server.properties', 'eula.txt', 'ops.json', 'whitelist.json',
+    'banned-players.json', 'banned-ips.json', 'usercache.json',
+    'server.jar', 'server-launch.jar', 'start.sh',
+    'user_jvm_args.txt', 'unix_args.txt', 'win_args.txt',
+  ]);
+  const BLOCKED_PACK_TOP_DIRS = new Set(['.panel', '.git', 'libraries', '.fabric', '.quilt', 'versions']);
+  const protectedWorldPrefixes = [
+    'world', 'world_nether', 'world_the_end',
+    levelName, `${levelName}_nether`, `${levelName}_the_end`,
+  ];
+  const isBlockedPackPath = (rel) => {
+    const norm = path.posix.normalize(String(rel || '').replace(/\\/g, '/')).replace(/^\.\//, '').toLowerCase();
+    if (!norm || norm === '.' || norm.startsWith('/') || norm.startsWith('..')) return true;
+    const parts = norm.split('/').filter(Boolean);
+    if (!parts.length) return true;
+    if (BLOCKED_PACK_TOP_DIRS.has(parts[0])) return true;
+    if (parts.some((seg) => seg === '.panel' || seg === '.git')) return true;
+    if (protectedWorldPrefixes.some((w) => norm === w || norm.startsWith(w + '/'))) return true;
+    const base = parts[parts.length - 1];
+    if (base === '.env' || base.startsWith('.env.') || base.endsWith('.sh') || base === 'unix_args.txt' || base === 'win_args.txt') return true;
+    if (parts.length === 1 && (BLOCKED_PACK_FILES.has(base) || /^(?:forge|neoforge)-.*\.jar$/.test(base))) return true;
+    return false;
   };
+  const resolvedFilesRoot = path.resolve(filesRoot);
+  const safeJoinRoot = (rel) => {
+    const out = path.resolve(resolvedFilesRoot, rel);
+    if (out !== resolvedFilesRoot && !out.startsWith(resolvedFilesRoot + path.sep)) return null;
+    return out;
+  };
+
+  try {
+    log(`Downloading modpack ${version.name || version.version_number || projectId}…`);
+    const hashes = {};
+    if (mrpackFile.hashes) {
+      if (mrpackFile.hashes.sha512) hashes.sha512 = mrpackFile.hashes.sha512;
+      if (mrpackFile.hashes.sha1) hashes.sha1 = mrpackFile.hashes.sha1;
+    }
+    await downloadToFile(mrpackFile.url, mrpackPath, MODRINTH, {
+      hashes,
+      maxBytes: MAX_MODPACK_BYTES,
+      timeoutMs: 300000,
+    });
+
+    const MAX_EXTRACT_TOTAL = 512 * 1024 * 1024;
+    const MAX_EXTRACT_FILES = 15000;
+    let extractedBytes = 0;
+    let extractedCount = 0;
+    const zip = await ZipReader.open(mrpackPath);
+    let index;
+    try {
+      index = await zip.readJson('modrinth.index.json', 8 * 1024 * 1024);
+      if (!index || typeof index !== 'object' || !Array.isArray(index.files)) {
+        throw httpError(400, 'Invalid .mrpack: missing modrinth.index.json');
+      }
+      // Extract overrides/ and server-overrides/ into staging directory
+      for (const prefix of ['overrides/', 'server-overrides/']) {
+        for (const entryName of zip.list(prefix)) {
+          const rel = safeEntryName(entryName.slice(prefix.length));
+          if (!rel || isBlockedPackPath(rel)) continue;
+          if (++extractedCount > MAX_EXTRACT_FILES) throw httpError(400, 'Modpack overrides contain too many files');
+          const buf = await zip.readBuffer(entryName, 64 * 1024 * 1024);
+          if (!buf) continue;
+          extractedBytes += buf.length;
+          if (extractedBytes > MAX_EXTRACT_TOTAL) throw httpError(400, 'Modpack overrides exceed 512 MB limit');
+          const out = safeJoinRoot(rel);
+          if (!out) continue;
+          await ensureDir(path.dirname(out));
+          await fsp.writeFile(out, buf);
+        }
+      }
+    } finally {
+      await zip.close();
+    }
+
+    // Download all server-compatible files into staging directory (bounded count & cumulative size)
+    const downloaded = [];
+    let skippedClientOnly = 0;
+    let totalDownloadedBytes = 0;
+    const MAX_PACK_FILES = 1500;
+    const MAX_PACK_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+    const packFiles = index.files;
+    for (let i = 0; i < packFiles.length; i++) {
+      const f = packFiles[i];
+      if (!f || !f.path || !Array.isArray(f.downloads) || !f.downloads.length) continue;
+      if (f.env && f.env.server === 'unsupported') {
+        skippedClientOnly++;
+        continue;
+      }
+      if (downloaded.length >= MAX_PACK_FILES) {
+        throw httpError(400, `Modpack exceeds maximum file count (${MAX_PACK_FILES})`);
+      }
+      const rel = safeEntryName(f.path);
+      if (!rel || isBlockedPackPath(rel)) continue;
+      const url = f.downloads.find((u) => {
+        try {
+          validateModFileUrl(u);
+          return MODRINTH(new URL(u));
+        } catch {
+          return false;
+        }
+      });
+      if (!url) continue;
+      const dest = safeJoinRoot(rel);
+      if (!dest) continue;
+      await ensureDir(path.dirname(dest));
+      const fHashes = {};
+      if (f.hashes && f.hashes.sha512) fHashes.sha512 = f.hashes.sha512;
+      else if (f.hashes && f.hashes.sha1) fHashes.sha1 = f.hashes.sha1;
+      if (i % 10 === 0 || i === packFiles.length - 1) {
+        log(`Staging modpack files (${i + 1}/${packFiles.length})…`);
+      }
+      const dlInfo = await downloadToFile(url, dest, MODRINTH, {
+        hashes: fHashes,
+        maxBytes: MAX_MOD_BYTES,
+        timeoutMs: 180000,
+      });
+      totalDownloadedBytes += (dlInfo && dlInfo.size) || 0;
+      if (totalDownloadedBytes > MAX_PACK_TOTAL_BYTES) {
+        throw httpError(400, 'Modpack exceeds maximum cumulative download size (2 GB)');
+      }
+      downloaded.push(rel);
+    }
+
+    // Detect loader & version from dependencies
+    const deps = index.dependencies || {};
+    const mcVersion = deps.minecraft || null;
+    let loader = null;
+    let loaderVersion = null;
+    if (deps['fabric-loader']) { loader = 'fabric'; loaderVersion = deps['fabric-loader']; }
+    else if (deps['neoforge']) { loader = 'neoforge'; loaderVersion = deps['neoforge']; }
+    else if (deps['forge']) { loader = 'forge'; loaderVersion = deps['forge']; }
+    else if (deps['quilt-loader']) { loader = 'quilt'; loaderVersion = deps['quilt-loader']; }
+
+    return {
+      stageDir,
+      filesRoot,
+      name: index.name || version.name || projectId,
+      versionNumber: version.version_number || index.versionId || null,
+      loader,
+      loaderVersion,
+      mcVersion,
+      downloaded,
+      skippedClientOnly,
+    };
+  } catch (err) {
+    await fsp.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 async function applyStagedModpack(serverDir, staged, { mode = 'clean', log = () => {} } = {}) {
   const modsDir = path.join(serverDir, 'mods');
-  const backupModsDir = path.join(serverDir, '.panel', 'tmp', `mods-bak-${Date.now()}`);
+  const tmpBase = path.join(serverDir, '.panel', 'tmp');
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const backupModsDir = path.join(tmpBase, `mods-bak-${runId}`);
+  const backupOverridesDir = path.join(tmpBase, `overrides-bak-${runId}`);
+  const rollback = { overwritten: [], createdFiles: [], createdDirs: [] };
   let movedOldMods = false;
   try {
     if (mode === 'clean' && fs.existsSync(modsDir)) {
-      await ensureDir(path.dirname(backupModsDir));
+      await ensureDir(tmpBase);
       await fsp.rename(modsDir, backupModsDir);
       movedOldMods = true;
       await ensureDir(modsDir);
+    }
+    await copyDirRecursive(staged.filesRoot, serverDir, { backupRoot: backupOverridesDir, rollback, relBase: '', skipModsRollback: movedOldMods });
+    if (mode === 'clean') {
       await saveManifest(serverDir, { version: 1, mods: {} });
     }
-    await copyDirRecursive(staged.filesRoot, serverDir);
     if (movedOldMods) {
       await fsp.rm(backupModsDir, { recursive: true, force: true }).catch(() => {});
     }
+    if (fs.existsSync(backupOverridesDir)) {
+      await fsp.rm(backupOverridesDir, { recursive: true, force: true }).catch(() => {});
+    }
     log(`Applied modpack "${staged.name}" (${mode === 'clean' ? 'clean swap' : 'merged'}) — ${staged.downloaded.length} files, skipped ${staged.skippedClientOnly} client-only.`);
   } catch (err) {
+    // Roll back non-mods/ overrides (restore overwritten files, remove newly created files/dirs)
+    for (const rel of rollback.createdFiles.reverse()) {
+      await fsp.rm(path.join(serverDir, rel), { force: true }).catch(() => {});
+    }
+    for (const entry of rollback.overwritten.reverse()) {
+      const dst = path.join(serverDir, entry.rel);
+      await ensureDir(path.dirname(dst)).catch(() => {});
+      await fsp.copyFile(entry.bak, dst).catch(() => {});
+    }
+    for (const rel of rollback.createdDirs.reverse()) {
+      await fsp.rmdir(path.join(serverDir, rel)).catch(() => {});
+    }
     if (movedOldMods && fs.existsSync(backupModsDir)) {
       await fsp.rm(modsDir, { recursive: true, force: true }).catch(() => {});
       await fsp.rename(backupModsDir, modsDir).catch(() => {});
+    }
+    if (fs.existsSync(backupOverridesDir)) {
+      await fsp.rm(backupOverridesDir, { recursive: true, force: true }).catch(() => {});
     }
     throw err;
   } finally {
@@ -936,14 +1074,37 @@ async function applyStagedModpack(serverDir, staged, { mode = 'clean', log = () 
   }
 }
 
-async function copyDirRecursive(src, dst) {
-  await ensureDir(dst);
+async function copyDirRecursive(src, dst, opts = null) {
+  const backupRoot = opts && opts.backupRoot;
+  const rollback = opts && opts.rollback;
+  const relBase = (opts && opts.relBase) || '';
+  const skipModsRollback = Boolean(opts && opts.skipModsRollback);
+  if (!fs.existsSync(dst)) {
+    await ensureDir(dst);
+    if (rollback && relBase) rollback.createdDirs.push(relBase);
+  }
   for (const ent of await fsp.readdir(src, { withFileTypes: true })) {
     const s = path.join(src, ent.name);
     const d = path.join(dst, ent.name);
+    const rel = relBase ? path.join(relBase, ent.name) : ent.name;
     if (ent.isDirectory()) {
-      await copyDirRecursive(s, d);
+      const lst = await fsp.lstat(d).catch(() => null);
+      if (lst && lst.isSymbolicLink()) continue;
+      await copyDirRecursive(s, d, opts ? { backupRoot, rollback, relBase: rel, skipModsRollback } : null);
     } else if (ent.isFile()) {
+      const lst = await fsp.lstat(d).catch(() => null);
+      if (lst && lst.isSymbolicLink()) continue;
+      const inModsClean = skipModsRollback && (rel === 'mods' || rel.startsWith(`mods${path.sep}`));
+      if (rollback && !inModsClean) {
+        if (lst && lst.isFile() && backupRoot) {
+          const bak = path.join(backupRoot, rel);
+          await ensureDir(path.dirname(bak));
+          await fsp.copyFile(d, bak);
+          rollback.overwritten.push({ rel, bak });
+        } else if (!lst) {
+          rollback.createdFiles.push(rel);
+        }
+      }
       await fsp.copyFile(s, d);
     }
   }

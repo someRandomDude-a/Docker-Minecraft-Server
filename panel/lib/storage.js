@@ -3,7 +3,8 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { httpError, readJson, writeJson, ensureDir, plainObject } = require('./util');
+const { httpError, readJson, writeJson, ensureDir, plainObject, AsyncLock } = require('./util');
+const settingsLock = new AsyncLock();
 
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
@@ -20,6 +21,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     autoBackupEnabled: false,
     autoBackupIntervalHours: 24,
     autoBackupKind: 'world',
+    autoBackupSkipIfIdle: false,
     maxUploadBytes: 2 * GB,
     maxServerBytes: 0,
     tempRetentionHours: 24,
@@ -59,6 +61,7 @@ function normalizeSettings(raw) {
     if (typeof s.autoBackupEnabled === 'boolean') out.storage.autoBackupEnabled = s.autoBackupEnabled;
     intField('autoBackupIntervalHours', 1, 720);
     if (s.autoBackupKind === 'world' || s.autoBackupKind === 'full') out.storage.autoBackupKind = s.autoBackupKind;
+    if (typeof s.autoBackupSkipIfIdle === 'boolean') out.storage.autoBackupSkipIfIdle = s.autoBackupSkipIfIdle;
     intField('maxUploadBytes', MB, 50 * GB);
     intField('maxServerBytes', 0, 1e15);
     intField('tempRetentionHours', 1, 720);
@@ -91,18 +94,20 @@ async function readPanelSettings(dataDir) {
 
 async function writePanelSettings(dataDir, patch) {
   if (!plainObject(patch)) throw httpError(400, 'Settings body must be an object');
-  const current = await readPanelSettings(dataDir);
-  const nextRaw = {
-    storage: { ...current.storage, ...(plainObject(patch.storage) ? patch.storage : {}) },
-    playit: { ...current.playit, ...(plainObject(patch.playit) ? patch.playit : {}) },
-  };
   // Reject nonsensical values from an API caller instead of silently clamping them.
   const validation = validatePatch(patch);
   if (validation) throw httpError(400, validation);
-  const next = normalizeSettings(nextRaw);
-  await ensureDir(dataDir);
-  await writeJson(settingsFile(dataDir), next, 0o600);
-  return next;
+  return settingsLock.run(async () => {
+    const current = await readPanelSettings(dataDir);
+    const nextRaw = {
+      storage: { ...current.storage, ...(plainObject(patch.storage) ? patch.storage : {}) },
+      playit: { ...current.playit, ...(plainObject(patch.playit) ? patch.playit : {}) },
+    };
+    const next = normalizeSettings(nextRaw);
+    await ensureDir(dataDir);
+    await writeJson(settingsFile(dataDir), next, 0o600);
+    return next;
+  });
 }
 
 function validatePatch(patch) {
@@ -128,6 +133,9 @@ function validatePatch(patch) {
     }
     if (s.autoBackupKind !== undefined && !['world', 'full'].includes(s.autoBackupKind)) {
       return 'Invalid autoBackupKind';
+    }
+    if (s.autoBackupSkipIfIdle !== undefined && typeof s.autoBackupSkipIfIdle !== 'boolean') {
+      return 'Invalid autoBackupSkipIfIdle';
     }
   }
   if (patch.playit !== undefined) {
@@ -197,7 +205,44 @@ function isWorldDirName(name, levelName) {
   return /^world(?:[_-].*)?$/i.test(name);
 }
 
-async function getStorageUsage(serverDir, dataDir) {
+const usageCache = new Map(); // key -> { at, data }
+const usageInFlight = new Map();
+const USAGE_TTL_MS = 60 * 1000;
+
+function invalidateStorageCache(serverDir) {
+  if (!serverDir) { usageCache.clear(); return; }
+  for (const k of usageCache.keys()) {
+    if (k.startsWith(`${serverDir}|`)) usageCache.delete(k);
+  }
+}
+
+async function getStorageUsage(serverDir, dataDir, opts = {}) {
+  const key = `${serverDir}|${dataDir}`;
+  const force = Boolean(opts && opts.force);
+  const cached = usageCache.get(key);
+  if (!force && cached) {
+    const age = Date.now() - cached.at;
+    if (age < USAGE_TTL_MS) return cached.data;
+    // Stale-while-revalidate: return last snapshot immediately & refresh in background!
+    if (!usageInFlight.has(key)) {
+      const bg = _computeStorageUsage(serverDir, dataDir)
+        .then((res) => { usageCache.set(key, { at: Date.now(), data: res }); return res; })
+        .catch(() => cached.data)
+        .finally(() => usageInFlight.delete(key));
+      usageInFlight.set(key, bg);
+    }
+    return cached.data;
+  }
+  const inFlight = usageInFlight.get(key);
+  if (inFlight && !force) return inFlight;
+  const p = _computeStorageUsage(serverDir, dataDir)
+    .then((res) => { usageCache.set(key, { at: Date.now(), data: res }); return res; })
+    .finally(() => { if (usageInFlight.get(key) === p) usageInFlight.delete(key); });
+  usageInFlight.set(key, p);
+  return p;
+}
+
+async function _computeStorageUsage(serverDir, dataDir) {
   const breakdown = {
     world: 0,
     mods: 0,
@@ -238,24 +283,41 @@ async function getStorageUsage(serverDir, dataDir) {
     let files = 0;
     if (stat.isDirectory()) {
       if (entry.name === '.panel') {
-        // Count panel backups and software snapshots separately so storage is transparent.
-        const backupStats = await dirStats(path.join(full, 'backups')).catch(() => ({ bytes: 0, files: 0 }));
-        const snapStats = await dirStats(path.join(full, 'snapshots')).catch(() => ({ bytes: 0, files: 0 }));
-        breakdown.backups += backupStats.bytes;
-        breakdown.snapshots += snapStats.bytes;
-        const rest = await dirStats(full).catch(() => ({ bytes: 0, files: 0 }));
-        bytes = rest.bytes;
-        breakdown.panel += Math.max(0, rest.bytes - backupStats.bytes - snapStats.bytes);
-        files = rest.files;
-        totalBytes += rest.bytes;
-        totalFiles += rest.files;
-        truncated = truncated || Boolean(rest.truncated);
-        top.push({ name: entry.name, bytes: rest.bytes, files: rest.files, kind: 'panel' });
+        // Walk .panel children once so backups/ and snapshots/ are never traversed twice
+        let restBytes = 0;
+        let restFiles = 0;
+        let bBytes = 0;
+        let sBytes = 0;
+        let pTrunc = false;
+        const pChildren = await fsp.readdir(full, { withFileTypes: true }).catch(() => []);
+        for (const ch of pChildren) {
+          const cf = path.join(full, ch.name);
+          const cst = await fsp.lstat(cf).catch(() => null);
+          if (!cst) continue;
+          if (cst.isDirectory()) {
+            const ds = await dirStats(cf).catch(() => ({ bytes: 0, files: 0 }));
+            restBytes += ds.bytes;
+            restFiles += ds.files;
+            pTrunc = pTrunc || Boolean(ds.truncated);
+            if (ch.name === 'backups') bBytes += ds.bytes;
+            else if (ch.name === 'snapshots') sBytes += ds.bytes;
+          } else if (cst.isFile()) {
+            restBytes += cst.size;
+            restFiles += 1;
+          }
+        }
+        breakdown.backups += bBytes;
+        breakdown.snapshots += sBytes;
+        breakdown.panel += Math.max(0, restBytes - bBytes - sBytes);
+        bytes = restBytes;
+        files = restFiles;
+        totalBytes += restBytes;
+        totalFiles += restFiles;
+        truncated = truncated || pTrunc;
+        top.push({ name: entry.name, bytes: restBytes, files: restFiles, kind: 'panel' });
         continue;
       }
-      const ds = entry.name === 'mods' || entry.name === 'plugins' || entry.name === 'logs' || isWorldDirName(entry.name, levelName)
-        ? await dirStats(full)
-        : await dirStats(full);
+      const ds = await dirStats(full);
       bytes = ds.bytes;
       files = ds.files;
       truncated = truncated || ds.truncated;
@@ -287,7 +349,13 @@ async function getStorageUsage(serverDir, dataDir) {
   let backupCount = 0;
   try {
     const bfiles = await fsp.readdir(path.join(dataDir, 'backups'));
-    backupCount = bfiles.filter((name) => name.endsWith('.tar.gz')).length;
+    const ids = new Set();
+    for (const name of bfiles) {
+      if (name.endsWith('.json') || name.endsWith('.tar.gz')) {
+        ids.add(name.replace(/\.(?:json|tar\.gz)$/, ''));
+      }
+    }
+    backupCount = ids.size;
   } catch {
     /* none */
   }
@@ -411,6 +479,7 @@ module.exports = {
   readPanelSettings,
   writePanelSettings,
   getStorageUsage,
+  invalidateStorageCache,
   dirStats,
   cleanTemp,
   cleanLogs,

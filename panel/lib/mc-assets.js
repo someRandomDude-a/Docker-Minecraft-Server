@@ -18,7 +18,7 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { ZipReader } = require('./zip');
 const { fetchJson, fetchBuffer, downloadToFile, hostSuffix } = require('./net');
-const { ensureDir, readJson, writeJson, AsyncLock } = require('./util');
+const { ensureDir, readJson, writeJson, atomicWrite, AsyncLock } = require('./util');
 
 const MOJANG_META = hostSuffix('mojang.com');
 const MC_HEADS = hostSuffix('mc-heads.net');
@@ -30,12 +30,27 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const advLock = new AsyncLock();
 const vanillaLock = new AsyncLock();
 const modTexIndexCache = new Map(); // serverDir -> { sig, entries: Map<ns:item|block, {jar, entry}> }
+const modTexIndexInFlight = new Map();
+const hudSpriteIndexCache = new Map(); // serverDir -> { sig, entries: Map<relLower, {jar, entry}> }
+const hudSpriteIndexInFlight = new Map();
 
 const HEAD_TTL_MS = 24 * 60 * 60 * 1000;
 const VANILLA_MANIFEST_URL = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json';
 
 function cacheRoot(serverDir) {
   return path.join(serverDir, '.panel', 'cache');
+}
+
+async function worldDatapacksDir(serverDir) {
+  try {
+    const raw = await fsp.readFile(path.join(serverDir, 'server.properties'), 'utf8');
+    const props = require('./properties').parseProperties(raw);
+    const lvl = String((props && props.map && props.map['level-name']) || 'world').trim();
+    if (lvl && /^[A-Za-z0-9._-]+$/.test(lvl) && !/^\.+$/.test(lvl)) {
+      return path.join(serverDir, lvl, 'datapacks');
+    }
+  } catch { /* fallback */ }
+  return path.join(serverDir, 'world', 'datapacks');
 }
 
 function normalizeId(raw, defaultNs = 'minecraft') {
@@ -53,23 +68,26 @@ function humanizeId(id) {
     .trim();
 }
 
-function resolveText(comp, lang) {
-  if (comp === null || comp === undefined) return '';
+const mcAssetHudChecked = new Set();
+
+function resolveText(comp, lang, depth = 0) {
+  if (depth > 16 || comp === null || comp === undefined) return '';
   if (typeof comp === 'string') return comp;
-  if (Array.isArray(comp)) return comp.map((c) => resolveText(c, lang)).join('');
+  if (Array.isArray(comp)) return comp.map((c) => resolveText(c, lang, depth + 1)).join('');
   if (typeof comp !== 'object') return String(comp);
   let out = '';
   if (typeof comp.text === 'string') out += comp.text;
   else if (typeof comp.translate === 'string') {
-    const template = lang[comp.translate] || comp.fallback || comp.translate;
-    const args = Array.isArray(comp.with) ? comp.with.map((a) => resolveText(a, lang)) : [];
+    const rawTpl = (lang && Object.prototype.hasOwnProperty.call(lang, comp.translate) ? lang[comp.translate] : null) || comp.fallback || comp.translate;
+    const template = typeof rawTpl === 'string' ? rawTpl : comp.translate;
+    const args = Array.isArray(comp.with) ? comp.with.map((a) => resolveText(a, lang, depth + 1)) : [];
     let idx = 0;
     out += template.replace(/%(?:(\d+)\$)?s/g, (_, n) => {
       const i = n ? Number(n) - 1 : idx++;
       return args[i] !== undefined ? args[i] : '';
     });
   }
-  if (Array.isArray(comp.extra)) out += comp.extra.map((e) => resolveText(e, lang)).join('');
+  if (Array.isArray(comp.extra)) out += comp.extra.map((e) => resolveText(e, lang, depth + 1)).join('');
   return out;
 }
 
@@ -120,7 +138,7 @@ async function listArchiveSources(serverDir) {
   }
 
   // 3. World datapacks (zip archives only here; folder packs handled separately)
-  const dpDir = path.join(serverDir, 'world', 'datapacks');
+  const dpDir = await worldDatapacksDir(serverDir);
   try {
     for (const ent of await fsp.readdir(dpDir, { withFileTypes: true })) {
       if (ent.isFile() && ent.name.endsWith('.zip')) {
@@ -229,31 +247,35 @@ async function detectMcVersion(serverDir) {
  * Mojang's official client JAR into Server/.panel/cache/vanilla/<ver>/.
  * Runs at most once per Minecraft version and only extracts textures + en_us.json.
  */
-async function ensureVanillaAssets(serverDir, mcVersionRaw) {
+async function ensureVanillaAssets(serverDir, mcVersionRaw, { force = false } = {}) {
   const mcVersion = mcVersionRaw || (await detectMcVersion(serverDir));
   if (!mcVersion || !/^[A-Za-z0-9._+-]{1,40}$/.test(mcVersion)) return null;
 
   const baseDir = path.join(cacheRoot(serverDir), 'vanilla', mcVersion);
   const doneFile = path.join(baseDir, '.ready.json');
-  if (fs.existsSync(doneFile)) return baseDir;
+  if (!force && fs.existsSync(doneFile)) return baseDir;
 
   return vanillaLock.run(async () => {
-    if (fs.existsSync(doneFile)) return baseDir;
+    if (!force && fs.existsSync(doneFile)) return baseDir;
     await ensureDir(baseDir);
 
     const tmpJar = path.join(baseDir, 'client.tmp.jar');
     try {
       const { data: manifest } = await fetchJson(VANILLA_MANIFEST_URL, MOJANG_META, { timeoutMs: 12000 });
       const versions = manifest && Array.isArray(manifest.versions) ? manifest.versions : [];
-      let entry = versions.find((v) => v.id === mcVersion);
-      if (!entry) entry = versions.find((v) => v.type === 'release');
+      const entry = versions.find((v) => v.id === mcVersion);
       if (!entry || !entry.url) return null;
 
       const { data: meta } = await fetchJson(entry.url, MOJANG_META, { timeoutMs: 12000 });
-      const clientUrl = meta && meta.downloads && meta.downloads.client && meta.downloads.client.url;
+      const clientObj = meta && meta.downloads && meta.downloads.client;
+      const clientUrl = clientObj && clientObj.url;
       if (!clientUrl) return null;
 
-      await downloadToFile(clientUrl, tmpJar, MOJANG_META, { timeoutMs: 90000, maxBytes: 80 * 1024 * 1024 });
+      await downloadToFile(clientUrl, tmpJar, MOJANG_META, {
+        timeoutMs: 90000,
+        maxBytes: 80 * 1024 * 1024,
+        hashes: clientObj.sha1 ? { sha1: clientObj.sha1 } : undefined,
+      });
 
       const zip = await ZipReader.open(tmpJar);
       let texCount = 0;
@@ -359,7 +381,12 @@ async function getAdvancementsTree(serverDir, { forceRefresh = false, ensureAsse
           if (!/^assets\/[a-z0-9_.-]+\/lang\/en_us\.json$/i.test(name)) continue;
           try {
             const obj = await zip.readJson(name, 4 * 1024 * 1024);
-            if (obj && typeof obj === 'object') Object.assign(lang, obj);
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+              for (const [k, v] of Object.entries(obj)) {
+                if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+                if (typeof v === 'string') lang[k] = v;
+              }
+            }
           } catch {
             /* ignore broken lang */
           }
@@ -386,8 +413,8 @@ async function getAdvancementsTree(serverDir, { forceRefresh = false, ensureAsse
       }
     }
 
-    // Also scan folder-based datapacks in world/datapacks/<pack>/data/...
-    const dpDir = path.join(serverDir, 'world', 'datapacks');
+    // Also scan folder-based datapacks in <level-name>/datapacks/<pack>/data/...
+    const dpDir = await worldDatapacksDir(serverDir);
     try {
       for (const ent of await fsp.readdir(dpDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue;
@@ -528,16 +555,26 @@ async function walkAdvFolder(root, cur, ns, rawAdv) {
 }
 
 async function getModTextureIndex(serverDir) {
+  const existing = modTexIndexInFlight.get(serverDir);
+  if (existing) return existing;
+  const p = _buildModTextureIndex(serverDir).finally(() => modTexIndexInFlight.delete(serverDir));
+  modTexIndexInFlight.set(serverDir, p);
+  return p;
+}
+
+async function _buildModTextureIndex(serverDir) {
   const modsDir = path.join(serverDir, 'mods');
-  let jars = [];
+  const jars = [];
   try {
-    for (const f of await fsp.readdir(modsDir)) {
+    const names = (await fsp.readdir(modsDir)).sort();
+    for (const f of names) {
       if (!f.endsWith('.jar')) continue;
       const p = path.join(modsDir, f);
       const st = await fsp.stat(p).catch(() => null);
       if (st && st.isFile()) jars.push({ path: p, mtimeMs: st.mtimeMs, size: st.size });
     }
   } catch {
+    modTexIndexCache.delete(serverDir);
     return new Map();
   }
   const sig = jars.map((j) => `${path.basename(j.path)}:${j.size}:${Math.floor(j.mtimeMs)}`).join('|');
@@ -569,6 +606,7 @@ async function getModTextureIndex(serverDir) {
       await zip.close();
     }
   }
+  if (modTexIndexCache.size > 32) modTexIndexCache.delete(modTexIndexCache.keys().next().value);
   modTexIndexCache.set(serverDir, { sig, entries });
   return entries;
 }
@@ -708,7 +746,7 @@ async function refreshHead(cacheDir, file, lookupKey) {
       return null;
     }
     await ensureDir(cacheDir);
-    await fsp.writeFile(file, buffer).catch(() => {});
+    await atomicWrite(file, buffer, 0o644).catch(() => {});
     return buffer;
   } catch {
     return null;
@@ -750,11 +788,13 @@ function averagePngColor(buf) {
     pos += 12 + len;
   }
   if (!width || !height || width > 256 || height > 4096 || bitDepth !== 8 || !idatParts.length) return null;
+  if (![0, 2, 3, 4, 6].includes(colorType)) return null;
   const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
   const stride = width * bpp;
+  const maxInflate = Math.min(8 * 1024 * 1024, height * (1 + stride) + 1024);
   let raw;
   try {
-    raw = zlib.inflateSync(Buffer.concat(idatParts));
+    raw = zlib.inflateSync(Buffer.concat(idatParts), { maxOutputLength: maxInflate });
   } catch {
     return null;
   }
@@ -849,7 +889,12 @@ async function getAssetMetadata(serverDir, { forceRefresh = false } = {}) {
           if (/^assets\/[a-z0-9_.-]+\/lang\/en_us\.json$/i.test(name)) {
             try {
               const obj = await zip.readJson(name, 4 * 1024 * 1024);
-              if (obj && typeof obj === 'object') Object.assign(rawLang, obj);
+              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                for (const [k, v] of Object.entries(obj)) {
+                  if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+                  if (typeof v === 'string') rawLang[k] = v;
+                }
+              }
             } catch { /* ignore */ }
           } else if (src.kind === 'mod') {
             const bm = name.match(/^assets\/([a-z0-9_.-]+)\/textures\/block\/([a-z0-9_.-]+)\.png$/i);
@@ -1029,26 +1074,75 @@ async function getServerIcon(serverDir) {
   return null;
 }
 
+async function getModHudSpriteIndex(serverDir) {
+  const existing = hudSpriteIndexInFlight.get(serverDir);
+  if (existing) return existing;
+  const p = _buildModHudSpriteIndex(serverDir).finally(() => hudSpriteIndexInFlight.delete(serverDir));
+  hudSpriteIndexInFlight.set(serverDir, p);
+  return p;
+}
+
+async function _buildModHudSpriteIndex(serverDir) {
+  const modsDir = path.join(serverDir, 'mods');
+  const jars = [];
+  try {
+    const names = (await fsp.readdir(modsDir)).sort();
+    for (const f of names) {
+      if (!f.endsWith('.jar')) continue;
+      const p = path.join(modsDir, f);
+      const st = await fsp.stat(p).catch(() => null);
+      if (st && st.isFile()) jars.push({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+    }
+  } catch {
+    hudSpriteIndexCache.delete(serverDir);
+    return new Map();
+  }
+  const sig = jars.map((j) => `${path.basename(j.path)}:${j.size}:${Math.floor(j.mtimeMs)}`).join('|');
+  const cached = hudSpriteIndexCache.get(serverDir);
+  if (cached && cached.sig === sig) return cached.entries;
+
+  const entries = new Map();
+  const marker = '/textures/gui/sprites/';
+  // Scan in reverse sorted order so later JARs win deterministically; prefer assets/minecraft/ overrides
+  for (const j of jars.slice().reverse()) {
+    let zip;
+    try { zip = await ZipReader.open(j.path); } catch { continue; }
+    try {
+      for (const name of zip.list('assets/')) {
+        const lower = name.toLowerCase();
+        const idx = lower.indexOf(marker);
+        if (idx === -1 || !lower.endsWith('.png')) continue;
+        const isMc = lower.startsWith('assets/minecraft/');
+        const rel = lower.slice(idx + marker.length);
+        const cur = entries.get(rel);
+        if (!cur || (isMc && !cur.isMc)) entries.set(rel, { jar: j.path, entry: name, isMc });
+      }
+    } finally {
+      await zip.close();
+    }
+  }
+  if (hudSpriteIndexCache.size > 32) hudSpriteIndexCache.delete(hudSpriteIndexCache.keys().next().value);
+  hudSpriteIndexCache.set(serverDir, { sig, entries });
+  return entries;
+}
+
 async function getHudSprite(serverDir, spriteRaw) {
   const key = String(spriteRaw || '').trim().toLowerCase();
   const candidates = HUD_SPRITES[key];
   if (!candidates) return null;
 
-  // 1. Read custom overrides straight from THIS server's mod JARs (no duplicate disk cache!)
-  const sources = await listArchiveSources(serverDir);
-  const modSources = sources.filter((s) => s.kind === 'mod').reverse();
-  for (const src of modSources) {
+  // 1. Read custom overrides straight from THIS server's mod JARs using cached O(1) index
+  const modHudIndex = await getModHudSpriteIndex(serverDir);
+  for (const rel of candidates) {
+    const hit = modHudIndex.get(rel.toLowerCase());
+    if (!hit) continue;
     let zip;
-    try { zip = await ZipReader.open(src.path); } catch { continue; }
+    try { zip = await ZipReader.open(hit.jar); } catch { continue; }
     try {
-      for (const name of zip.list('assets/')) {
-        for (const rel of candidates) {
-          if (name.toLowerCase().endsWith(`/textures/gui/sprites/${rel.toLowerCase()}`)) {
-            const buf = await zip.readBuffer(name, 512 * 1024);
-            if (buf && buf.length > 32) return buf;
-          }
-        }
-      }
+      const buf = await zip.readBuffer(hit.entry, 512 * 1024);
+      if (buf && buf.length > 32) return buf;
+    } catch {
+      /* corrupt or oversized override; fall through to vanilla */
     } finally {
       await zip.close();
     }
@@ -1064,10 +1158,12 @@ async function getHudSprite(serverDir, spriteRaw) {
         const p = path.join(vBase, 'textures', 'gui', 'sprites', ...rel.split('/'));
         try { return await fsp.readFile(p); } catch { /* miss */ }
       }
-      // Existing cache predates HUD/server_list extraction — re-extract once.
-      if (!fs.existsSync(path.join(vBase, 'textures', 'gui', 'sprites', 'server_list'))) {
-        await fsp.rm(localDone, { force: true }).catch(() => {});
-        ensureVanillaAssets(serverDir, mcVersion).catch(() => {});
+      // Existing cache predates HUD/server_list extraction — re-extract once per server+version.
+      const hudKey = `${serverDir}:${mcVersion}`;
+      if (!mcAssetHudChecked.has(hudKey) && !fs.existsSync(path.join(vBase, 'textures', 'gui', 'sprites', 'server_list'))) {
+        ensureVanillaAssets(serverDir, mcVersion, { force: true })
+          .then(() => mcAssetHudChecked.add(hudKey))
+          .catch(() => {});
       }
     }
   }

@@ -264,23 +264,58 @@ async function pullImage(image) {
   }
   const params = new URLSearchParams({ fromImage: repo });
   if (tag) params.set('tag', tag);
-  const res = await dockerRequest('POST', `/images/create?${params.toString()}`, { timeoutMs: 300000 });
+  const res = await new Promise((resolve, reject) => {
+    const reqHeaders = {};
+    if (ENDPOINT.type === 'socket') reqHeaders.Host = 'docker';
+    if (ENDPOINT.type === 'http' && ENDPOINT.basicAuth) reqHeaders.Authorization = `Basic ${ENDPOINT.basicAuth}`;
+    const apiPath = `/images/create?${params.toString()}`;
+    const options = ENDPOINT.type === 'socket'
+      ? { socketPath: ENDPOINT.socketPath, path: apiPath, method: 'POST', headers: reqHeaders }
+      : { protocol: ENDPOINT.protocol, hostname: ENDPOINT.hostname, port: ENDPOINT.port, path: apiPath, method: 'POST', headers: reqHeaders, ...ENDPOINT.tls };
+    const transport = ENDPOINT.type === 'http' && ENDPOINT.protocol === 'https:' ? https : http;
+    const req = transport.request(options, (resp) => {
+      let leftover = '';
+      let pullErr = null;
+      let errBuf = '';
+      resp.on('data', (chunk) => {
+        const str = chunk.toString('utf8');
+        if (resp.statusCode !== 200) {
+          if (errBuf.length < 4096) errBuf += str;
+          return;
+        }
+        leftover += str;
+        let idx;
+        while ((idx = leftover.indexOf('\n')) !== -1) {
+          const line = leftover.slice(0, idx).trim();
+          leftover = leftover.slice(idx + 1);
+          if (!line) continue;
+          try {
+            const obj = JSON.parse(line);
+            if (!pullErr && obj && (obj.error || obj.errorDetail)) {
+              pullErr = obj.error || JSON.stringify(obj.errorDetail);
+            }
+          } catch { /* progress noise */ }
+        }
+        if (leftover.length > 65536) leftover = leftover.slice(-4096);
+      });
+      resp.on('end', () => {
+        if (resp.statusCode !== 200) return resolve({ status: resp.statusCode || 0, body: Buffer.from(errBuf) });
+        if (leftover.trim()) {
+          try {
+            const obj = JSON.parse(leftover.trim());
+            if (!pullErr && obj && (obj.error || obj.errorDetail)) pullErr = obj.error || JSON.stringify(obj.errorDetail);
+          } catch { /* ignore */ }
+        }
+        resolve({ status: 200, pullErr });
+      });
+      resp.on('error', reject);
+    });
+    req.setTimeout(300000, () => req.destroy(Object.assign(new Error('Docker pull timed out'), { code: 'ETIMEDOUT' })));
+    req.on('error', reject);
+    req.end();
+  });
   if (res.status !== 200) fail('pull image', res);
-  // The pull endpoint streams JSON progress lines. Report the first error found.
-  const text = res.body.toString('utf8');
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && (obj.error || obj.errorDetail)) {
-        throw httpError(502, `Docker pull failed: ${obj.error || JSON.stringify(obj.errorDetail)}`);
-      }
-    } catch (err) {
-      if (err && err.status) throw err;
-      /* ignore non-JSON progress noise */
-    }
-  }
+  if (res.pullErr) throw httpError(502, `Docker pull failed: ${res.pullErr}`);
   return true;
 }
 
@@ -367,8 +402,19 @@ async function getContainerLogs(id, { tail = 200 } = {}) {
 async function updateContainer(id, { memoryBytes, nanoCpus } = {}) {
   const ref = checkRef(id);
   const body = {};
-  if (Number.isFinite(memoryBytes) && memoryBytes > 0) body.Memory = Math.floor(memoryBytes);
-  if (Number.isFinite(nanoCpus) && nanoCpus > 0) body.NanoCpus = Math.floor(nanoCpus);
+  if (memoryBytes === 0) {
+    body.Memory = 0;
+    body.MemorySwap = 0;
+  } else if (Number.isFinite(memoryBytes) && memoryBytes > 0) {
+    body.Memory = Math.floor(memoryBytes);
+    // Keep MemorySwap aligned (equal = no swap / avoids Docker error when raising Memory past old MemorySwap)
+    body.MemorySwap = Math.floor(memoryBytes) * 2;
+  }
+  if (nanoCpus === 0) {
+    body.NanoCpus = 0;
+  } else if (Number.isFinite(nanoCpus) && nanoCpus > 0) {
+    body.NanoCpus = Math.floor(nanoCpus);
+  }
   if (!Object.keys(body).length) return true;
   const res = await dockerRequest('POST', `/containers/${encodeURIComponent(ref)}/update`, { body, timeoutMs: 15000 });
   if (res.status !== 200) fail('update container', res);
@@ -632,12 +678,16 @@ async function recreateContainerWithPorts(containerRef, portBindings, { exposedP
   hostCfg.PortBindings = portBindings;
   const newConfig = {
     Image: cfg.Image,
+    Hostname: cfg.Hostname,
+    Domainname: cfg.Domainname,
     Env: cfg.Env,
     Cmd: cfg.Cmd,
     Entrypoint: cfg.Entrypoint,
     WorkingDir: cfg.WorkingDir,
     User: cfg.User,
     Labels: cfg.Labels,
+    Healthcheck: cfg.Healthcheck,
+    Volumes: cfg.Volumes,
     ExposedPorts: exposedPorts || cfg.ExposedPorts || {},
     Tty: cfg.Tty,
     OpenStdin: cfg.OpenStdin,
@@ -646,20 +696,34 @@ async function recreateContainerWithPorts(containerRef, portBindings, { exposedP
     HostConfig: hostCfg,
   };
   const networks = (info.NetworkSettings && info.NetworkSettings.Networks) || {};
+  const primaryNet = hostCfg.NetworkMode && networks[hostCfg.NetworkMode];
+  if (primaryNet && hostCfg.NetworkMode !== 'bridge' && hostCfg.NetworkMode !== 'host' && hostCfg.NetworkMode !== 'none') {
+    const ep = {};
+    if (primaryNet.IPAMConfig && primaryNet.IPAMConfig.IPv4Address) ep.IPAMConfig = { IPv4Address: primaryNet.IPAMConfig.IPv4Address };
+    const aliases = Array.isArray(primaryNet.Aliases) ? primaryNet.Aliases.filter((a) => a && a !== info.Id.slice(0, 12)) : [];
+    if (aliases.length) ep.Aliases = aliases;
+    if (Object.keys(ep).length) newConfig.NetworkingConfig = { EndpointsConfig: { [hostCfg.NetworkMode]: ep } };
+  }
   const backupName = `${name}-recreate-${Date.now()}`;
 
-  if (wasRunning) await stopContainer(info.Id, 20);
+  if (!wasRunning) { /* no-op */ }
+  else await stopContainer(info.Id, 60);
   // Rename old container as safety net before creating the replacement
   const renRes = await dockerRequest('POST', `/containers/${encodeURIComponent(info.Id)}/rename?name=${encodeURIComponent(backupName)}`, { timeoutMs: 15000 });
-  if (renRes.status !== 204) fail('rename container', renRes);
+  if (renRes.status !== 204) {
+    if (wasRunning) await startContainer(info.Id).catch(() => {});
+    fail('rename container', renRes);
+  }
 
   let newId = null;
   try {
     newId = await createContainer(name, newConfig);
     for (const [netName, netCfg] of Object.entries(networks)) {
       if (netName === 'bridge' || netName === 'host' || netName === 'none') continue;
+      if (hostCfg.NetworkMode === netName) continue;
       const ipv4 = netCfg && netCfg.IPAMConfig && netCfg.IPAMConfig.IPv4Address ? netCfg.IPAMConfig.IPv4Address : undefined;
-      await connectContainerToNetwork(netName, newId, { ipv4Address: ipv4 }).catch(() => {});
+      const aliases = netCfg && Array.isArray(netCfg.Aliases) ? netCfg.Aliases.filter((a) => a && a !== info.Id.slice(0, 12)) : undefined;
+      await connectContainerToNetwork(netName, newId, { ipv4Address: ipv4, aliases });
     }
     if (wasRunning) await startContainer(newId);
     await removeContainer(info.Id, true).catch(() => {});

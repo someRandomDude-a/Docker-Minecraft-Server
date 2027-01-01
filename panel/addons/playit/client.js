@@ -12,13 +12,27 @@
     id: 'playit',
     mount(root, ctx) {
       const { el, btn, api, openModal, confirmDialog, toast, reportError, iconHtml, fmtDate, copyText } = ctx;
+      const safePlayitUrl = (raw) => {
+        try {
+          const u = new URL(String(raw || ''));
+          if (u.protocol !== 'https:') return null;
+          if (u.hostname !== 'playit.gg' && !u.hostname.endsWith('.playit.gg')) return null;
+          return u.href;
+        } catch { return null; }
+      };
       let data = null;
       let loading = false;
+      let polling = false;
       let linkTimer = null;
+      let destroyed = false;
       let tunnelFilter = 'all';
 
       const stopPolling = () => {
         if (linkTimer) { clearInterval(linkTimer); linkTimer = null; }
+      };
+      const startPolling = () => {
+        if (destroyed || linkTimer) return;
+        linkTimer = setInterval(pollLink, 2200);
       };
 
       const formatLinkStatus = (status) => ({
@@ -57,22 +71,26 @@
         loading = true;
         try {
           data = await api('GET', `/api/playit${opts.refresh ? '?refresh=1' : ''}`);
+          if (destroyed) return;
           render();
           if (data.link && data.link.status && !['linked', 'UserRejected', 'error', 'expired'].includes(data.link.status)) {
-            if (!linkTimer) linkTimer = setInterval(pollLink, 2200);
+            startPolling();
           } else {
             stopPolling();
           }
         } catch (err) {
-          reportError(err, 'Could not load playit status');
+          if (!destroyed) reportError(err, 'Could not load playit status');
         } finally {
           loading = false;
         }
       };
 
       const pollLink = async () => {
+        if (polling || destroyed) return;
+        polling = true;
         try {
           const res = await api('POST', '/api/playit/link/poll');
+          if (destroyed) return;
           const p = res && res.poll;
           if (!data) return;
           if (p && p.status === 'linked') {
@@ -92,7 +110,9 @@
           renderAccounts();
         } catch (err) {
           stopPolling();
-          reportError(err, 'Could not check link status');
+          if (!destroyed) reportError(err, 'Could not check link status');
+        } finally {
+          polling = false;
         }
       };
 
@@ -115,8 +135,9 @@
             data.link = res.link;
             renderAccounts();
             stopPolling();
-            linkTimer = setInterval(pollLink, 2200);
-            if (res.link.link) window.open(res.link.link, '_blank', 'noopener,noreferrer');
+            startPolling();
+            const safeUrl = safePlayitUrl(res.link.link);
+            if (safeUrl) window.open(safeUrl, '_blank', 'noopener,noreferrer');
             toast('Approve the login on playit.gg to upgrade this account', 'info', 5500);
           }
         } catch (err) {
@@ -146,8 +167,9 @@
                       data.link = res.link;
                       renderAccounts();
                       stopPolling();
-                      linkTimer = setInterval(pollLink, 2200);
-                      if (res.link.link) window.open(res.link.link, '_blank', 'noopener,noreferrer');
+                      startPolling();
+                      const safeUrl = safePlayitUrl(res.link.link);
+                      if (safeUrl) window.open(safeUrl, '_blank', 'noopener,noreferrer');
                     }
                     modal.close();
                   } catch (err) { reportError(err, 'Could not start linking'); }
@@ -205,11 +227,12 @@
         );
         protoSel.value = isEdit ? (existing.portType || 'both') : (defaults.defaultTunnelProtocol || 'both');
         if (isEdit) protoSel.disabled = true;
-        openModal({
+        const subText = () => `Routes traffic to ${ipInp.value.trim() || '127.0.0.1'}:${portInp.value || P.serverPort || 25565} inside this server.`;
+        const modal = openModal({
           title: isEdit ? `Edit "${existing.name}"` : 'New tunnel',
-          subtitle: `Routes traffic to ${ipInp.value}:${portInp.value} inside this server.`,
+          subtitle: subText(),
           body: el('div', { class: 'form-grid' },
-            accounts.length ? el('label', { class: 'field' }, el('span', {}, 'Account'), acctSel) : null,
+            (isEdit ? accounts.length > 1 : editable.length > 1) ? el('label', { class: 'field' }, el('span', {}, 'Account'), acctSel) : null,
             el('label', { class: 'field' }, el('span', {}, 'Name'), nameInp),
             el('label', { class: 'field' }, el('span', {}, 'Protocol'), protoSel),
             el('label', { class: 'field' }, el('span', {}, 'Local IP'), ipInp),
@@ -226,6 +249,7 @@
                 const localIp = ipInp.value.trim();
                 const localPort = Number(portInp.value);
                 const targetAcct = acctSel.value || defAcct;
+                if (!targetAcct) throw new Error('Link a self-managed Playit account first');
                 if (name.length < 3) throw new Error('Name must be at least 3 characters');
                 if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) throw new Error('Invalid port');
                 const url = isEdit
@@ -233,6 +257,7 @@
                   : `/api/playit/accounts/${encodeURIComponent(targetAcct)}/tunnels`;
                 const payload = isEdit ? { name, localIp, localPort } : { name, localIp, localPort, portType: protoSel.value };
                 const res = await api('POST', url, payload);
+                if (destroyed) return;
                 if (res && res.status) data = res.status;
                 toast(isEdit ? 'Tunnel updated' : 'Tunnel created', 'success');
                 render();
@@ -240,6 +265,12 @@
             },
           ],
         });
+        const syncSub = () => {
+          const p = modal.root.querySelector('.modal-head p');
+          if (p) p.textContent = subText();
+        };
+        ipInp.addEventListener('input', syncSub);
+        portInp.addEventListener('input', syncSub);
       };
 
       const renderAccounts = () => {
@@ -253,7 +284,8 @@
 
         const link = data.link;
         if (link && link.code && !['UserRejected', 'error', 'expired'].includes(link.status)) {
-          const openA = el('a', { class: 'btn btn-primary btn-sm', href: link.link, target: '_blank', rel: 'noopener noreferrer' },
+          const safeHref = safePlayitUrl(link.link) || 'https://playit.gg';
+          const openA = el('a', { class: 'btn btn-primary btn-sm', href: safeHref, target: '_blank', rel: 'noopener noreferrer' },
             el('span', { class: 'btn-icon', html: iconHtml('link') }), el('span', {}, 'Open playit.gg'));
           acctBody.append(el('div', { class: 'link-flow glass-inset' },
             el('div', { class: 'eyebrow' }, el('span', { class: 'pulse-dot' }), formatLinkStatus(link.status)),
@@ -397,6 +429,44 @@
           const row = (k, v) => info.append(el('div', { class: 'info-row' }, el('span', { class: 'info-label' }, k), el('span', { class: 'info-value mono' }, v)));
           row('Container', (C.pair && C.pair.playitContainerName) || '—');
           row('Image', data.image || '—');
+          const ipBtn = btn('Shared IP', 'btn btn-ghost btn-sm', {
+            icon: 'network',
+            onClick: () => {
+      const curIp = (data.network && data.network.internalIp) || data.internalIp || '';
+              const inp = el('input', { class: 'input', type: 'text', value: curIp, placeholder: 'Auto (leave blank) or e.g. 10.200.42.15' });
+              openModal({
+                title: 'Shared Playit Network IP',
+                subtitle: 'Fixed IPv4 inside the dynamic internal Docker network',
+                body: el('label', { class: 'field' }, el('span', {}, 'Internal IPv4 (blank = auto)'), inp),
+                actions: [
+                  { label: 'Cancel', class: 'btn btn-ghost' },
+                  { label: 'Apply IP', class: 'btn btn-primary', onClick: async () => {
+                    const res = await api('POST', '/api/playit/network', { internalIp: inp.value.trim() });
+                    toast(res.internalIp ? `Assigned ${res.internalIp}` : 'Reset to auto-assigned IP', 'success');
+                    if (res.status) data = res.status;
+                    render();
+                  }},
+                ],
+              });
+            },
+          });
+          const cmpBtn = btn('Compare tunnels', 'btn btn-secondary btn-sm', {
+            icon: 'search',
+            onClick: async () => {
+              try {
+                const cmp = await api('GET', '/api/playit/compare');
+                const items = [...(cmp.directMatches || []), ...(cmp.importable || [])];
+                const body = items.length
+                  ? el('div', { class: 'stack-sm' }, ...items.map((t) => el('div', { class: 'info-row' },
+                      el('span', { class: 'info-label' }, `${t.name || t.address || 'Tunnel'} (${t.worksDirectly ? 'Direct match' : 'Needs update'})`),
+                      el('span', { class: 'info-value mono' }, t.matchReason || '')
+                    )))
+                  : el('p', { class: 'inline-hint' }, 'No existing tunnels found on this account yet.');
+                openModal({ title: 'Compare Existing Tunnels', subtitle: `Server game port: ${cmp.gamePort}`, body, actions: [{ label: 'Close', class: 'btn btn-primary' }] });
+              } catch (err) { reportError(err, 'Could not compare tunnels'); }
+            },
+          });
+          ctrActions.append(cmpBtn, ipBtn);
           if (C.statusText) row('Status', C.statusText);
           ctrBody.append(info);
           const agentAct = async (action, label) => {
@@ -432,6 +502,8 @@
         for (const a of accounts) filterSel.append(el('option', { value: a.id }, a.label));
         filterSel.value = accounts.some((a) => a.id === tunnelFilter) ? tunnelFilter : 'all';
         tunnelFilter = filterSel.value;
+        filterSel.classList.toggle('hidden', accounts.length <= 1);
+        if (accounts.length <= 1) tunnelFilter = 'all';
         newTunBtn.classList.toggle('hidden', !editable.length);
 
         const visibleAccts = tunnelFilter === 'all' ? accounts : accounts.filter((a) => a.id === tunnelFilter);
@@ -447,20 +519,27 @@
           const acct = t.account;
           const ro = acct.isSelfManaged === false;
           const enabled = t.enabled !== false;
-          const attached = acct.isActive && Number(t.localPort) === Number(srvPort) && (t.localIp === '127.0.0.1' || t.localIp === 'localhost');
+          const srvIp = (data.network && data.network.internalIp) || data.internalIp || '';
+          const attached = acct.isActive && Number(t.localPort) === Number(srvPort)
+            && (t.localIp === '127.0.0.1' || t.localIp === 'localhost' || t.localIp === '0.0.0.0' || (srvIp && t.localIp === srvIp));
           const actions = el('div', { class: 'tunnel-actions' });
           if (t.address) actions.append(btn('Copy address', 'btn btn-ghost btn-sm', { icon: 'copy', onClick: () => copyText(t.address) }));
           if (!attached) {
             actions.append(btn('Attach here', 'btn btn-primary btn-sm', {
               icon: 'link',
-              onClick: async () => {
-                try {
+              onClick: () => confirmDialog({
+                title: `Attach "${t.name || 'tunnel'}" here?`,
+                message: `Routes ${t.address || 'this tunnel'} to 127.0.0.1:${srvPort}. Active players on the previous target may disconnect.`,
+                confirmLabel: 'Attach here',
+                confirmClass: 'btn-primary',
+                onConfirm: async () => {
                   const res = await api('POST', `/api/playit/accounts/${encodeURIComponent(acct.id)}/tunnels/${encodeURIComponent(t.id)}/attach`, { localPort: srvPort });
+                  if (destroyed) return;
                   if (res && res.status) data = res.status;
                   render();
                   toast(res && res.warning ? `Attached (${res.warning})` : `Attached to 127.0.0.1:${srvPort}`, res && res.warning ? 'warn' : 'success');
-                } catch (err) { reportError(err, 'Could not attach tunnel'); }
-              },
+                },
+              }),
             }));
           }
           if (!ro) {
@@ -470,10 +549,11 @@
                 onClick: async () => {
                   try {
                     const res = await api('POST', `/api/playit/accounts/${encodeURIComponent(acct.id)}/tunnels/${encodeURIComponent(t.id)}`, { enabled: !enabled });
+                    if (destroyed) return;
                     if (res && res.status) data = res.status;
-                    renderTunnels();
+                    render();
                     toast(enabled ? 'Tunnel disabled' : 'Tunnel enabled', 'success');
-                  } catch (err) { reportError(err, 'Could not update tunnel'); }
+                  } catch (err) { if (!destroyed) reportError(err, 'Could not update tunnel'); }
                 },
               }),
               btn('Delete', 'btn btn-danger-soft btn-sm', {
@@ -485,8 +565,9 @@
                   confirmClass: 'btn-danger',
                   onConfirm: async () => {
                     const res = await api('POST', `/api/playit/accounts/${encodeURIComponent(acct.id)}/tunnels/${encodeURIComponent(t.id)}/delete`, {});
+                    if (destroyed) return;
                     if (res && res.status) data = res.status;
-                    renderTunnels();
+                    render();
                     toast('Tunnel deleted', 'success');
                   },
                 }),
@@ -513,8 +594,15 @@
       };
 
       const renderSettings = () => {
-        if (!data || settingsForm.children.length) return;
+        if (!data) return;
         const s = data.settings || {};
+        if (settingsForm.children.length) {
+          const autoStart = settingsForm.querySelector('#addon-pl-autostart');
+          const autoTunnel = settingsForm.querySelector('#addon-pl-autotunnel');
+          if (autoStart) autoStart.checked = Boolean(s.autoStartAgent);
+          if (autoTunnel) autoTunnel.checked = Boolean(s.autoCreateTunnel);
+          return;
+        }
         const mkCheck = (id, checked, title, sub) => {
           const inp = el('input', { type: 'checkbox', id });
           inp.checked = Boolean(checked);
@@ -597,7 +685,7 @@
       );
 
       load({ refresh: false });
-      return { refresh: () => load({ refresh: true }), destroy: stopPolling };
+      return { refresh: () => load({ refresh: true }), destroy: () => { destroyed = true; stopPolling(); } };
     },
   };
 })();

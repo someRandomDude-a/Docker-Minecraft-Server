@@ -230,6 +230,9 @@ class PlayitManager {
     this.stateFile = path.join(this.dataDir, 'playit.json');
     this.apiBase = resolveApiBase();
     this.containerLock = new AsyncLock();
+    this.stateLock = new AsyncLock();
+    this.networkLock = new AsyncLock();
+    this.accountLock = new AsyncLock();
     this.pendingLink = null;
     this.linkPolling = null;
     this.lastError = null;
@@ -242,26 +245,28 @@ class PlayitManager {
 
   async init() {
     await ensureDir(this.dataDir);
-    const state = await this.readState();
-    // Migrate an existing playit agent key from the legacy SECRET_KEY env var.
-    if (!state.accounts.length) {
-      const envKey = String(process.env.SECRET_KEY || '').trim();
-      if (envKey && envKey !== 'YOUR_PLAYIT_SECRET_KEY' && /^[A-Za-z0-9_-]{20,256}$/.test(envKey)) {
-        const acct = {
-          id: newAccountId(),
-          label: 'Imported (env)',
-          secretKey: envKey,
-          agentId: null,
-          agentName: null,
-          linkedAt: new Date().toISOString(),
-          source: 'env',
-          isSelfManaged: null,
-          hasPremium: false,
-          accountStatus: null,
-        };
-        await this.writeState({ ...state, activeAccountId: acct.id, accounts: [acct] });
+    await this.stateLock.run(async () => {
+      const state = await this.readState();
+      // Migrate an existing playit agent key from the legacy SECRET_KEY env var.
+      if (!state.accounts.length) {
+        const envKey = String(process.env.SECRET_KEY || '').trim();
+        if (envKey && envKey !== 'YOUR_PLAYIT_SECRET_KEY' && /^[A-Za-z0-9_-]{20,256}$/.test(envKey)) {
+          const acct = {
+            id: newAccountId(),
+            label: 'Imported (env)',
+            secretKey: envKey,
+            agentId: null,
+            agentName: null,
+            linkedAt: new Date().toISOString(),
+            source: 'env',
+            isSelfManaged: null,
+            hasPremium: false,
+            accountStatus: null,
+          };
+          await this.writeState({ ...state, activeAccountId: acct.id, accounts: [acct] });
+        }
       }
-    }
+    });
   }
 
   _normalizeState(raw) {
@@ -308,6 +313,7 @@ class PlayitManager {
       version: 2,
       activeAccountId,
       accounts,
+      internalIp: typeof obj.internalIp === 'string' && /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(obj.internalIp.trim()) ? obj.internalIp.trim() : null,
       // Legacy top-level mirror fields kept in sync for internal/older readers.
       secretKey: active ? active.secretKey : '',
       linkedAt: active ? active.linkedAt : null,
@@ -329,6 +335,7 @@ class PlayitManager {
       version: 2,
       activeAccountId: normalized.activeAccountId || null,
       accounts: normalized.accounts,
+      internalIp: normalized.internalIp || null,
       // Keep v1 fields mirrored so downgrades / external checks stay sane.
       secretKey: normalized.secretKey || '',
       linkedAt: normalized.linkedAt || null,
@@ -352,59 +359,61 @@ class PlayitManager {
   }
 
   async saveKey(secretKey, agentData, opts = {}) {
-    const state = await this.readState();
-    const label = opts.label ? validateAccountLabel(opts.label) : null;
-    const source = opts.source || 'manual';
-    const perms = (agentData && agentData.permissions) || {};
-    const agentId = (agentData && agentData.agent_id) || null;
-    const existing = opts.upgradeAccountId
-      ? state.accounts.find((a) => a.id === opts.upgradeAccountId)
-      : state.accounts.find((a) => safeEqual(a.secretKey, secretKey) || (agentId && a.agentId === agentId));
-    let account;
-    if (existing) {
-      if (opts.upgradeAccountId && existing.agentId && agentId && existing.agentId !== agentId) {
-        existing.upgradedFromAgentId = existing.agentId;
+    return this.stateLock.run(async () => {
+      const state = await this.readState();
+      const label = opts.label ? validateAccountLabel(opts.label) : null;
+      const source = opts.source || 'manual';
+      const perms = (agentData && agentData.permissions) || {};
+      const agentId = (agentData && agentData.agent_id) || null;
+      const existing = opts.upgradeAccountId
+        ? state.accounts.find((a) => a.id === opts.upgradeAccountId)
+        : state.accounts.find((a) => safeEqual(a.secretKey, secretKey) || (agentId && a.agentId === agentId));
+      let account;
+      if (existing) {
+        if (opts.upgradeAccountId && existing.agentId && agentId && existing.agentId !== agentId) {
+          existing.upgradedFromAgentId = existing.agentId;
+        }
+        existing.secretKey = secretKey;
+        existing.agentId = agentId || existing.agentId;
+        existing.agentName = (agentData && agentData.name) || existing.agentName;
+        if (label) existing.label = label;
+        if (opts.upgradeAccountId) existing.source = source;
+        if (typeof perms.is_self_managed === 'boolean') existing.isSelfManaged = perms.is_self_managed;
+        if (typeof perms.has_premium === 'boolean') existing.hasPremium = perms.has_premium;
+        if (perms.account_status) existing.accountStatus = perms.account_status;
+        // Remove any duplicate entry that shares the new secret key/agentId.
+        if (opts.upgradeAccountId) {
+          state.accounts = state.accounts.filter((a) => a.id === existing.id || (!safeEqual(a.secretKey, secretKey) && (!agentId || a.agentId !== agentId)));
+        }
+        account = existing;
+      } else {
+        account = {
+          id: newAccountId(),
+          label: label || validateAccountLabel((agentData && agentData.name) || (agentId ? `Agent ${String(agentId).slice(0, 8)}` : `Playit Account ${state.accounts.length + 1}`)),
+          secretKey,
+          agentId,
+          agentName: (agentData && agentData.name) || null,
+          linkedAt: new Date().toISOString(),
+          source,
+          isSelfManaged: typeof perms.is_self_managed === 'boolean' ? perms.is_self_managed : null,
+          hasPremium: Boolean(perms.has_premium),
+          accountStatus: perms.account_status || null,
+        };
+        state.accounts.push(account);
       }
-      existing.secretKey = secretKey;
-      existing.agentId = agentId || existing.agentId;
-      existing.agentName = (agentData && agentData.name) || existing.agentName;
-      if (label) existing.label = label;
-      if (opts.upgradeAccountId) existing.source = source;
-      if (typeof perms.is_self_managed === 'boolean') existing.isSelfManaged = perms.is_self_managed;
-      if (typeof perms.has_premium === 'boolean') existing.hasPremium = perms.has_premium;
-      if (perms.account_status) existing.accountStatus = perms.account_status;
-      // Remove any duplicate entry that shares the new secret key/agentId.
-      if (opts.upgradeAccountId) {
-        state.accounts = state.accounts.filter((a) => a.id === existing.id || (!safeEqual(a.secretKey, secretKey) && (!agentId || a.agentId !== agentId)));
+      const attach = opts.attach !== false;
+      if (attach || !state.activeAccountId) {
+        state.activeAccountId = account.id;
       }
-      account = existing;
-    } else {
-      account = {
-        id: newAccountId(),
-        label: label || validateAccountLabel((agentData && agentData.name) || (agentId ? `Agent ${String(agentId).slice(0, 8)}` : `Playit Account ${state.accounts.length + 1}`)),
-        secretKey,
-        agentId,
-        agentName: (agentData && agentData.name) || null,
-        linkedAt: new Date().toISOString(),
-        source,
-        isSelfManaged: typeof perms.is_self_managed === 'boolean' ? perms.is_self_managed : null,
-        hasPremium: Boolean(perms.has_premium),
-        accountStatus: perms.account_status || null,
-      };
-      state.accounts.push(account);
-    }
-    const attach = opts.attach !== false;
-    if (attach || !state.activeAccountId) {
-      state.activeAccountId = account.id;
-    }
-    if (agentData) {
-      const cacheEntry = { data: agentData, expires: Date.now() + AGENT_CACHE_MS };
-      this.agentCaches.set(account.id, cacheEntry);
-      if (state.activeAccountId === account.id) this.agentCache = cacheEntry;
-    }
-    this.agentError = null;
-    await this.writeState(state);
-    return account;
+      if (agentData) {
+        const cacheEntry = { data: agentData, expires: Date.now() + AGENT_CACHE_MS };
+        this.agentCaches.set(account.id, cacheEntry);
+        if (state.activeAccountId === account.id) this.agentCache = cacheEntry;
+      }
+      this.agentError = null;
+      await this.writeState(state);
+      return account;
+    });
   }
 
   async apiRequest(apiPath, body = {}, { key = null, auth = true, timeoutMs = 20000 } = {}) {
@@ -566,12 +575,13 @@ class PlayitManager {
   }
 
   async ensureAgentContainer({ recreate = false, pull = false } = {}) {
-    const state = await this.readState();
-    if (!state.secretKey) throw httpError(400, 'Link a playit account or save a secret key first');
     const ctx = await this.getPairContext();
     if (!ctx.canManage) throw httpError(503, ctx.reason || 'Docker container management is unavailable');
 
     return this.containerLock.run(async () => {
+      // Re-read state INSIDE containerLock so concurrent account switches never use a stale SECRET_KEY
+      const state = await this.readState();
+      if (!state.secretKey) throw httpError(400, 'Link a playit account or save a secret key first');
       const current = await this.containerStatus();
       let needCreate = !current.exists;
       if (current.exists && !recreate) {
@@ -617,6 +627,9 @@ class PlayitManager {
           HostConfig: {
             NetworkMode: `container:${ctx.selfId}`,
             RestartPolicy: { Name: 'unless-stopped' },
+            SecurityOpt: ['no-new-privileges:true'],
+            PidsLimit: 128,
+            Memory: 256 * 1024 * 1024,
             Mounts: [
               {
                 Type: 'volume',
@@ -724,7 +737,7 @@ class PlayitManager {
       if (!label) label = target.label;
       if (opts.attach === undefined) attach = state.activeAccountId === target.id;
     }
-    this.pendingLink = {
+    const pendingObj = {
       code,
       label,
       attach,
@@ -735,14 +748,15 @@ class PlayitManager {
       createdAt: Date.now(),
       expiresAt: Date.now() + CLAIM_TTL_MS,
     };
+    this.pendingLink = pendingObj;
     // Prime the claim so the code is registered with playit. Failure here can be retried by polling.
     try {
       await this.claimSetup(code);
     } catch (err) {
-      // Network errors are surfaced on the first poll; invalid code is practically impossible.
-      if (err instanceof PlayitApiError) {
-        this.pendingLink.status = 'error';
-        this.pendingLink.error = err.message;
+      // Only update status if this pending link is still active (not cancelled/replaced).
+      if (this.pendingLink === pendingObj && err instanceof PlayitApiError) {
+        pendingObj.status = 'error';
+        pendingObj.error = err.message;
       }
     }
     return this.linkState();
@@ -763,11 +777,17 @@ class PlayitManager {
   }
 
   async pollLink() {
-    if (this.linkPolling) return this.linkPolling;
-    this.linkPolling = this._pollLinkOnce().finally(() => {
-      this.linkPolling = null;
+    if (this.linkPolling && this._linkPollingTarget === this.pendingLink) return this.linkPolling;
+    const target = this.pendingLink;
+    this._linkPollingTarget = target;
+    const p = this._pollLinkOnce().finally(() => {
+      if (this.linkPolling === p) {
+        this.linkPolling = null;
+        this._linkPollingTarget = null;
+      }
     });
-    return this.linkPolling;
+    this.linkPolling = p;
+    return p;
   }
 
   async _pollLinkOnce() {
@@ -787,6 +807,7 @@ class PlayitManager {
 
     try {
       const statusData = await this.claimSetup(pending.code);
+      if (this.pendingLink !== pending) return this.linkState();
       pending.status = statusData;
       pending.error = null;
       if (statusData === 'UserAccepted') {
@@ -799,6 +820,7 @@ class PlayitManager {
           }
           throw err;
         }
+        if (this.pendingLink !== pending) return this.linkState();
         const secretKey = validateSecretKey(exchanged && exchanged.secret_key);
         let agentData = null;
         try {
@@ -808,6 +830,7 @@ class PlayitManager {
           await new Promise((resolve) => setTimeout(resolve, 1200));
           agentData = await this.verifyKey(secretKey);
         }
+        if (this.pendingLink !== pending) return this.linkState();
         const saved = await this.saveKey(secretKey, agentData, {
           label: pending.label,
           source: 'claim',
@@ -816,7 +839,7 @@ class PlayitManager {
         });
         const shouldAttach = pending.attach !== false;
         const upgraded = Boolean(pending.upgradeAccountId);
-        this.pendingLink = null;
+        if (this.pendingLink === pending) this.pendingLink = null;
         if (shouldAttach) this._kickAfterLink();
         this.onActivity(upgraded ? `Playit account "${saved.label}" upgraded to self-managed.` : `Playit account "${saved.label}" linked.`, 'success');
         return { status: 'linked', accountId: saved.id, upgraded, link: null, error: null };
@@ -827,7 +850,7 @@ class PlayitManager {
       }
       return this.linkState();
     } catch (err) {
-      if (err instanceof PlayitApiError) {
+      if (this.pendingLink === pending && err instanceof PlayitApiError) {
         pending.status = 'error';
         pending.error = err.message;
       }
@@ -880,8 +903,10 @@ class PlayitManager {
     }
     // Refresh tunnel cache so addresses show up as soon as playit assigns them.
     this.agentCache = null;
+    this.agentCaches.clear();
     setTimeout(() => {
       this.agentCache = null;
+      this.agentCaches.clear();
     }, 4000).unref?.();
   }
 
@@ -930,89 +955,112 @@ class PlayitManager {
   }
 
   async ensureSharedNetworkInfo(accountId) {
-    const netName = process.env.PANEL_INTERNAL_NETWORK || 'mcpanel-playit-net';
-    const netState = await docker.ensureNetwork(netName, {
-      internal: true,
-      labels: { 'mcpanel.managed': 'true', 'mcpanel.role': 'playit-network' },
-    }).catch(() => ({ available: false }));
-    if (!netState || !netState.available) {
-      return { supported: false, netName: null, subnet: null, gateway: null, serverIp: null };
-    }
-
-    const subnet = netState.subnet || null;
-    const gateway = netState.gateway || null;
-    const state = await this.readState();
-    const self = await docker.getSelfContainer().catch(() => null);
-    let serverIp = state.internalIp || null;
-
-    if (self && self.Id) {
-      const nets = (self.NetworkSettings && self.NetworkSettings.Networks) || {};
-      if (nets[netName] && nets[netName].IPAddress) {
-        serverIp = nets[netName].IPAddress;
-      } else {
-        // Validate any stored override actually belongs to the dynamically allocated subnet
-        if (serverIp && subnet && !docker.ipInSubnet(serverIp, subnet)) {
-          serverIp = null;
-        }
-        if (!serverIp && subnet) {
-          const containersMap = (netState.data && netState.data.Containers) || {};
-          serverIp = docker.pickFreeIpInSubnet(subnet, gateway, containersMap);
-        }
-        // Connect with chosen static IP (or let Docker assign one if subnet info unavailable)
-        await docker.connectContainerToNetwork(netName, self.Id, serverIp ? { ipv4Address: serverIp } : {}).catch(async () => {
-          // Retry with auto-assigned IP on race/conflict
-          await docker.connectContainerToNetwork(netName, self.Id, {}).catch(() => {});
-        });
-        const refreshed = await docker.inspectContainer(self.Id).catch(() => null);
-        const assigned = refreshed && refreshed.found && refreshed.data.NetworkSettings && refreshed.data.NetworkSettings.Networks && refreshed.data.NetworkSettings.Networks[netName];
-        if (assigned && assigned.IPAddress) serverIp = assigned.IPAddress;
+    return this.networkLock.run(async () => {
+      const netName = process.env.PANEL_INTERNAL_NETWORK || 'mcpanel-playit-net';
+      const netState = await docker.ensureNetwork(netName, {
+        internal: true,
+        labels: { 'mcpanel.managed': 'true', 'mcpanel.role': 'playit-network' },
+      }).catch(() => ({ available: false }));
+      if (!netState || !netState.available) {
+        return { supported: false, netName: null, subnet: null, gateway: null, serverIp: null };
       }
-      if (serverIp && serverIp !== state.internalIp) {
-        state.internalIp = serverIp;
-        await this.writeState(state).catch(() => {});
+
+      const subnet = netState.subnet || null;
+      const gateway = netState.gateway || null;
+      const state = await this.readState();
+      const self = await docker.getSelfContainer().catch(() => null);
+      let serverIp = state.internalIp || null;
+
+      if (self && self.Id) {
+        const nets = (self.NetworkSettings && self.NetworkSettings.Networks) || {};
+        if (nets[netName] && nets[netName].IPAddress) {
+          serverIp = nets[netName].IPAddress;
+        } else {
+          // Validate any stored override actually belongs to the dynamically allocated subnet
+          if (serverIp && subnet && !docker.ipInSubnet(serverIp, subnet)) {
+            serverIp = null;
+          }
+          if (!serverIp && subnet) {
+            const containersMap = (netState.data && netState.data.Containers) || {};
+            serverIp = docker.pickFreeIpInSubnet(subnet, gateway, containersMap);
+          }
+          // Connect with chosen static IP (or let Docker assign one if subnet info unavailable)
+          await docker.connectContainerToNetwork(netName, self.Id, serverIp ? { ipv4Address: serverIp } : {}).catch(async () => {
+            // Retry with auto-assigned IP on race/conflict
+            await docker.connectContainerToNetwork(netName, self.Id, {}).catch(() => {});
+          });
+          const refreshed = await docker.inspectContainer(self.Id).catch(() => null);
+          const assigned = refreshed && refreshed.found && refreshed.data.NetworkSettings && refreshed.data.NetworkSettings.Networks && refreshed.data.NetworkSettings.Networks[netName];
+          if (assigned && assigned.IPAddress) serverIp = assigned.IPAddress;
+        }
+        if (serverIp && serverIp !== state.internalIp) {
+          await this.stateLock.run(async () => {
+            const latest = await this.readState();
+            if (latest.internalIp !== serverIp) {
+              latest.internalIp = serverIp;
+              await this.writeState(latest);
+            }
+          }).catch(() => {});
+        }
       }
-    }
-    return { supported: true, netName, subnet, gateway, serverIp, accountId };
+      return { supported: true, netName, subnet, gateway, serverIp, accountId };
+    });
   }
 
   async setInternalIp(ipRaw) {
     const ip = String(ipRaw || '').trim();
-    if (ip && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+    if (ip && !/^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(ip)) {
       throw httpError(400, 'Enter a valid IPv4 address');
     }
-    const netName = process.env.PANEL_INTERNAL_NETWORK || 'mcpanel-playit-net';
-    const netState = await docker.ensureNetwork(netName, {
-      internal: true,
-      labels: { 'mcpanel.managed': 'true', 'mcpanel.role': 'playit-network' },
-    }).catch(() => ({ available: false }));
-    if (ip && netState.available && netState.subnet && !docker.ipInSubnet(ip, netState.subnet)) {
-      throw httpError(400, `IP ${ip} must be inside the active network subnet (${netState.subnet})`);
-    }
-    const state = await this.readState();
-    const self = await docker.getSelfContainer().catch(() => null);
-    let assignedIp = ip || null;
-    if (self && self.Id && netState.available) {
-      await docker.disconnectContainerFromNetwork(netName, self.Id, true).catch(() => {});
-      await docker.connectContainerToNetwork(netName, self.Id, ip ? { ipv4Address: ip } : {}).catch((err) => {
-        throw httpError(409, `Could not assign IP ${ip || 'auto'}: ${err.message}`);
+    return this.networkLock.run(async () => {
+      const netName = process.env.PANEL_INTERNAL_NETWORK || 'mcpanel-playit-net';
+      const netState = await docker.ensureNetwork(netName, {
+        internal: true,
+        labels: { 'mcpanel.managed': 'true', 'mcpanel.role': 'playit-network' },
+      }).catch(() => ({ available: false }));
+      if (!netState.available) {
+        throw httpError(503, 'Docker network management is unavailable; cannot change internal IP');
+      }
+      if (ip && netState.subnet && !docker.ipInSubnet(ip, netState.subnet)) {
+        throw httpError(400, `IP ${ip} must be inside the active network subnet (${netState.subnet})`);
+      }
+      const self = await docker.getSelfContainer().catch(() => null);
+      let assignedIp = ip || null;
+      if (self && self.Id) {
+        // Capture live IP on netName BEFORE disconnecting for accurate rollback
+        const curNets = (self.NetworkSettings && self.NetworkSettings.Networks) || {};
+        const prevLiveIp = (curNets[netName] && curNets[netName].IPAddress) || null;
+        await docker.disconnectContainerFromNetwork(netName, self.Id, true).catch(() => {});
+        try {
+          await docker.connectContainerToNetwork(netName, self.Id, ip ? { ipv4Address: ip } : {});
+        } catch (err) {
+          // Attempt rollback reconnect so container isn't left stranded off the internal network
+          await docker.connectContainerToNetwork(netName, self.Id, prevLiveIp ? { ipv4Address: prevLiveIp } : {}).catch(() => {});
+          throw httpError(409, `Could not assign IP ${ip || 'auto'}: ${err.message}`);
+        }
+        const refreshed = await docker.inspectContainer(self.Id).catch(() => null);
+        const netCfg = refreshed && refreshed.found && refreshed.data.NetworkSettings && refreshed.data.NetworkSettings.Networks && refreshed.data.NetworkSettings.Networks[netName];
+        if (netCfg && netCfg.IPAddress) assignedIp = netCfg.IPAddress;
+      }
+      await this.stateLock.run(async () => {
+        const latest = await this.readState();
+        latest.internalIp = assignedIp;
+        await this.writeState(latest);
       });
-      const refreshed = await docker.inspectContainer(self.Id).catch(() => null);
-      const netCfg = refreshed && refreshed.found && refreshed.data.NetworkSettings && refreshed.data.NetworkSettings.Networks && refreshed.data.NetworkSettings.Networks[netName];
-      if (netCfg && netCfg.IPAddress) assignedIp = netCfg.IPAddress;
-    }
-    state.internalIp = assignedIp;
-    await this.writeState(state);
-    return { ok: true, internalIp: assignedIp, subnet: netState.subnet || null, netName: netState.available ? netName : null };
+      return { ok: true, internalIp: assignedIp, subnet: netState.subnet || null, netName };
+    });
   }
 
   async setManualKey(rawKey, { start = true, label = null, attach = true } = {}) {
     const key = validateSecretKey(rawKey);
     const agentData = await this.verifyKey(key);
-    const state = await this.readState();
-    const prevActive = state.activeAccountId;
-    const saved = await this.saveKey(key, agentData, { label, source: 'manual', attach });
-    const changed = attach && (!prevActive || prevActive !== saved.id);
-    this.pendingLink = null;
+    const { prevActive, saved, changed } = await this.accountLock.run(async () => {
+      const state = await this.readState();
+      const prev = state.activeAccountId;
+      const acct = await this.saveKey(key, agentData, { label, source: 'manual', attach });
+      if (attach) this.pendingLink = null;
+      return { prevActive: prev, saved: acct, changed: attach && (!prev || prev !== acct.id) };
+    });
     let container = null;
     if (attach && start) {
       this._kickAfterLink();
@@ -1026,14 +1074,20 @@ class PlayitManager {
 
   async attachAccount(accountIdRaw, { start = true } = {}) {
     const accountId = validateAccountId(accountIdRaw);
-    const state = await this.readState();
-    const account = state.accounts.find((a) => a.id === accountId);
-    if (!account) throw httpError(404, 'Playit account not found');
-    state.activeAccountId = account.id;
-    await this.writeState(state);
-    this.agentCache = this.agentCaches.get(account.id) || null;
-    this.agentError = null;
-    this.lastError = null;
+    const account = await this.accountLock.run(async () => {
+      const found = await this.stateLock.run(async () => {
+        const state = await this.readState();
+        const acct = state.accounts.find((a) => a.id === accountId);
+        if (!acct) throw httpError(404, 'Playit account not found');
+        state.activeAccountId = acct.id;
+        await this.writeState(state);
+        this.agentCache = this.agentCaches.get(acct.id) || null;
+        this.agentError = null;
+        this.lastError = null;
+        return acct;
+      });
+      return found;
+    });
     if (start) {
       this._kickAfterLink();
       await Promise.race([this.waitForAfterLink(), new Promise((resolve) => setTimeout(resolve, 2500))]);
@@ -1042,36 +1096,53 @@ class PlayitManager {
     return { ok: true, accountId: account.id, lastError: this.lastError };
   }
 
-  async detachAccount() {
-    const state = await this.readState();
-    const active = this._getAccount(state);
-    let containerErr = null;
-    try {
-      await this.removeAgent();
-    } catch (err) {
-      containerErr = err.message;
-    }
-    state.activeAccountId = null;
-    await this.writeState(state);
-    this.agentCache = null;
-    this.agentError = null;
-    this.lastError = null;
-    if (active) this.onActivity(`Detached playit account "${active.label}" from this server.`, 'info');
-    return { ok: true, detached: active ? active.id : null, error: containerErr };
+  async detachAccount(accountId = null) {
+    return this.accountLock.run(async () => {
+      const state = await this.readState();
+      const active = this._getAccount(state);
+      if (accountId && (!active || active.id !== accountId)) {
+        return { ok: true, detached: null, error: null };
+      }
+      let containerErr = null;
+      try {
+        await this.removeAgent();
+      } catch (err) {
+        containerErr = err.message;
+      }
+      await this.stateLock.run(async () => {
+        const latest = await this.readState();
+        if (!accountId || latest.activeAccountId === (active && active.id)) {
+          latest.activeAccountId = null;
+          await this.writeState(latest);
+        }
+        this.agentCache = null;
+        if (active) this.agentCaches.delete(active.id);
+        this.agentError = null;
+        this.lastError = null;
+      });
+      if (active) this.onActivity(`Detached playit account "${active.label}" from this server.`, 'info');
+      return { ok: true, detached: active ? active.id : null, error: containerErr };
+    });
   }
 
   async renameAccount(accountIdRaw, labelRaw) {
     const accountId = validateAccountId(accountIdRaw);
-    const state = await this.readState();
-    const account = state.accounts.find((a) => a.id === accountId);
-    if (!account) throw httpError(404, 'Playit account not found');
-    account.label = validateAccountLabel(labelRaw, account.label);
-    await this.writeState(state);
-    return { ok: true, id: account.id, label: account.label };
+    return this.stateLock.run(async () => {
+      const state = await this.readState();
+      const account = state.accounts.find((a) => a.id === accountId);
+      if (!account) throw httpError(404, 'Playit account not found');
+      account.label = validateAccountLabel(labelRaw, account.label);
+      await this.writeState(state);
+      return { ok: true, id: account.id, label: account.label };
+    });
   }
 
   async removeAccount(accountIdRaw, { deleteTunnels = false } = {}) {
     const accountId = validateAccountId(accountIdRaw);
+    return this.accountLock.run(() => this._removeAccountUnlocked(accountId, { deleteTunnels }));
+  }
+
+  async _removeAccountUnlocked(accountId, { deleteTunnels = false } = {}) {
     const state = await this.readState();
     const idx = state.accounts.findIndex((a) => a.id === accountId);
     if (idx === -1) throw httpError(404, 'Playit account not found');
@@ -1100,27 +1171,32 @@ class PlayitManager {
       } catch (err) {
         tunnelDeleteError = tunnelDeleteError || err.message;
       }
-      state.activeAccountId = null;
       this.agentCache = null;
       this.agentError = null;
       this.lastError = null;
     }
-    state.accounts.splice(idx, 1);
     this.agentCaches.delete(account.id);
-    await this.writeState(state);
+    await this.stateLock.run(async () => {
+      const latest = await this.readState();
+      latest.accounts = latest.accounts.filter((a) => a.id !== account.id);
+      if (latest.activeAccountId === account.id) latest.activeAccountId = null;
+      await this.writeState(latest);
+    });
     this.onActivity(`Removed playit account "${account.label}".`, 'info');
     return { removed: account.id, wasActive, deletedTunnels, error: tunnelDeleteError };
   }
 
   async unlink({ deleteTunnels = false } = {}) {
-    const state = await this.readState();
-    if (!state.activeAccountId) {
+    return this.accountLock.run(async () => {
+      const state = await this.readState();
+      if (!state.activeAccountId) {
+        this.pendingLink = null;
+        return { linked: false, deletedTunnels: [], error: null };
+      }
+      const res = await this._removeAccountUnlocked(state.activeAccountId, { deleteTunnels });
       this.pendingLink = null;
-      return { linked: false, deletedTunnels: [], error: null };
-    }
-    const res = await this.removeAccount(state.activeAccountId, { deleteTunnels });
-    this.pendingLink = null;
-    return { linked: false, deletedTunnels: res.deletedTunnels, error: res.error };
+      return { linked: false, deletedTunnels: res.deletedTunnels, error: res.error };
+    });
   }
 
   // ---------------- Tunnels ----------------
@@ -1140,7 +1216,20 @@ class PlayitManager {
       if (typeof permissions.is_self_managed === 'boolean' && account.isSelfManaged !== permissions.is_self_managed) { account.isSelfManaged = permissions.is_self_managed; dirty = true; }
       if (typeof permissions.has_premium === 'boolean' && account.hasPremium !== permissions.has_premium) { account.hasPremium = permissions.has_premium; dirty = true; }
       if (permissions.account_status && account.accountStatus !== permissions.account_status) { account.accountStatus = permissions.account_status; dirty = true; }
-      if (dirty) await this.writeState(state);
+      if (dirty) {
+        await this.stateLock.run(async () => {
+          const latest = await this.readState();
+          const target = latest.accounts.find((a) => a.id === account.id);
+          // Skip stale response if the account's secret key was upgraded/changed mid-flight
+          if (!target || !safeEqual(target.secretKey, account.secretKey)) return;
+          let changed = false;
+          if (data.agent_id && data.agent_id !== target.agentId) { target.agentId = data.agent_id; changed = true; }
+          if (typeof permissions.is_self_managed === 'boolean' && target.isSelfManaged !== permissions.is_self_managed) { target.isSelfManaged = permissions.is_self_managed; changed = true; }
+          if (typeof permissions.has_premium === 'boolean' && target.hasPremium !== permissions.has_premium) { target.hasPremium = permissions.has_premium; changed = true; }
+          if (permissions.account_status && target.accountStatus !== permissions.account_status) { target.accountStatus = permissions.account_status; changed = true; }
+          if (changed) await this.writeState(latest);
+        }).catch(() => {});
+      }
       return {
         linked: true,
         agent: {
@@ -1421,6 +1510,7 @@ class PlayitManager {
       activeAccountId: active ? active.id : null,
       accounts: accountInfos,
       serverPort,
+      internalIp: state.internalIp || null,
       keyHint,
       linkedAt: active ? active.linkedAt : null,
       agentId: activeInfo ? activeInfo.agentId : null,

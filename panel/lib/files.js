@@ -41,7 +41,7 @@ const READONLY_EXTS = {
 };
 
 const BLOCKED_TOP_DIRS = new Set(['.panel', '.git', '.fabric', '.cache', 'libraries', 'versions', 'cache', 'crash-reports']);
-const BLOCKED_NAMES = new Set(['.env', '.env.local', 'id_rsa', 'playit.json', 'auth.json', 'panel.json']);
+const BLOCKED_NAMES = new Set(['.env', '.env.local', 'id_rsa', 'playit.json', 'auth.json', 'panel.json', 'restic.key', 'session.secret', 'initial-password.txt']);
 
 function normalizeRelPath(raw) {
   const s = String(raw || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
@@ -50,7 +50,8 @@ function normalizeRelPath(raw) {
   const parts = s.split('/');
   for (const p of parts) {
     if (!p || p === '.' || p === '..') throw httpError(400, 'Invalid path segment');
-    if (BLOCKED_NAMES.has(p.toLowerCase())) throw httpError(403, 'Access to this file is restricted');
+    const low = p.toLowerCase();
+    if (BLOCKED_NAMES.has(low) || low.startsWith('.env.')) throw httpError(403, 'Access to this file is restricted');
   }
   if (BLOCKED_TOP_DIRS.has(parts[0].toLowerCase())) {
     throw httpError(403, 'This directory is managed internally and cannot be edited');
@@ -60,11 +61,29 @@ function normalizeRelPath(raw) {
 
 function classifyFile(filename) {
   const lower = String(filename || '').toLowerCase();
-  if (BLOCKED_NAMES.has(lower)) return null;
+  if (BLOCKED_NAMES.has(lower) || lower.startsWith('.env.')) return null;
   const ext = path.extname(lower);
   if (EDITABLE_EXTS[ext]) return { lang: EDITABLE_EXTS[ext], editable: true, ext };
   if (READONLY_EXTS[ext]) return { lang: READONLY_EXTS[ext], editable: false, ext };
   return null;
+}
+
+function assertAllowedResolvedRel(rootReal, targetReal) {
+  const realRel = path.relative(rootReal, targetReal);
+  if (realRel === '..' || realRel.startsWith('..' + path.sep) || path.isAbsolute(realRel)) {
+    throw httpError(403, 'Symlink target escapes server directory');
+  }
+  const segs = realRel ? realRel.split(path.sep).filter(Boolean) : [];
+  if (segs.length && BLOCKED_TOP_DIRS.has(segs[0].toLowerCase())) {
+    throw httpError(403, 'Symlink target points into a protected directory');
+  }
+  for (const seg of segs) {
+    const low = seg.toLowerCase();
+    if (BLOCKED_NAMES.has(low) || low.startsWith('.env.')) {
+      throw httpError(403, 'Symlink target points to a protected file');
+    }
+  }
+  return realRel;
 }
 
 async function resolveSafePath(serverDir, relRaw) {
@@ -75,15 +94,39 @@ async function resolveSafePath(serverDir, relRaw) {
   if (resolved !== rootReal && !resolved.startsWith(rootReal + path.sep)) {
     throw httpError(403, 'Path escapes server directory');
   }
-  // Check existing realpath to block symlinks pointing outside serverDir
+  // Check existing realpath to block symlinks pointing outside serverDir or into .panel/secrets
   try {
     const targetReal = await fsp.realpath(resolved);
     if (targetReal !== rootReal && !targetReal.startsWith(rootReal + path.sep)) {
       throw httpError(403, 'Symlink target escapes server directory');
     }
+    assertAllowedResolvedRel(rootReal, targetReal);
     return { rel, full: targetReal, exists: true };
   } catch (err) {
     if (err && err.code === 'ENOENT') {
+      // Walk upward to verify the deepest existing ancestor is safely inside rootReal and not blocked
+      let ancestor = path.dirname(resolved);
+      while (ancestor && ancestor !== rootReal && ancestor.startsWith(rootReal + path.sep)) {
+        try {
+          const ancReal = await fsp.realpath(ancestor);
+          if (ancReal !== rootReal && !ancReal.startsWith(rootReal + path.sep)) {
+            throw httpError(403, 'Symlink ancestor escapes server directory');
+          }
+          assertAllowedResolvedRel(rootReal, ancReal);
+          const tail = path.relative(ancestor, resolved);
+          const safeFull = path.resolve(ancReal, tail);
+          if (!safeFull.startsWith(rootReal + path.sep)) {
+            throw httpError(403, 'Resolved path escapes server directory');
+          }
+          return { rel, full: safeFull, exists: false };
+        } catch (aErr) {
+          if (aErr && aErr.code === 'ENOENT') {
+            ancestor = path.dirname(ancestor);
+            continue;
+          }
+          throw aErr;
+        }
+      }
       return { rel, full: resolved, exists: false };
     }
     throw err;
@@ -202,10 +245,44 @@ async function writeFile(serverDir, relRaw, content) {
   };
 }
 
+async function undoLastFileEdit(serverDir, relRaw) {
+  if (!relRaw) throw httpError(400, 'File path is required');
+  const { rel, full, exists } = await resolveSafePath(serverDir, relRaw);
+  const info = classifyFile(path.basename(full));
+  if (!info || !info.editable) {
+    throw httpError(403, 'This file type is read-only or not permitted for restore');
+  }
+  if (exists) {
+    const lst = await fsp.lstat(full).catch(() => null);
+    if (lst && (lst.isSymbolicLink() || lst.isDirectory())) {
+      throw httpError(400, 'Cannot overwrite a directory or symbolic link');
+    }
+  } else {
+    const lst = await fsp.lstat(full).catch(() => null);
+    if (lst && lst.isSymbolicLink()) throw httpError(403, 'Refusing to follow dangling symbolic link');
+  }
+  const bakDir = path.join(serverDir, '.panel', 'file-backups');
+  const hash = crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12);
+  const bakFile = path.join(bakDir, `${hash}-${path.basename(full)}.bak`);
+  try {
+    await fsp.access(bakFile);
+  } catch {
+    throw httpError(404, 'No undo backup exists for this file');
+  }
+  const bakBuf = await fsp.readFile(bakFile);
+  await atomicWrite(full, bakBuf, 0o644);
+  await fsp.rm(bakFile, { force: true }).catch(() => {});
+  const st = await fsp.stat(full);
+  return { ok: true, path: rel, name: path.basename(full), size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
+}
+
 module.exports = {
   listDir,
   readFile,
   writeFile,
+  undoLastFileEdit,
   classifyFile,
+  resolveSafePath,
+  normalizeRelPath,
   MAX_FILE_BYTES,
 };

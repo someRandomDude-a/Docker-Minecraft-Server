@@ -13,6 +13,7 @@ const zlib = require('zlib');
 const crypto = require('crypto');
 const { once } = require('events');
 const { httpError, ensureDir, readJson, writeJson } = require('./util');
+const restic = require('./restic');
 
 const BLOCK = 512;
 const MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024 - 1;
@@ -200,117 +201,62 @@ async function createBackup(serverDir, dataDir, options = {}) {
   const dir = backupDir(dataDir);
   await ensureDir(dir);
   const paths = backupPaths(dataDir, id);
-  const part = `${paths.archive}.part`;
   const levelName = await readLevelName(serverDir);
-  log(`Collecting files for ${kind} backup…`);
-  const items = await walkEntries(serverDir, kind, levelName, log);
-  if (!items.length) throw httpError(400, 'Nothing to back up yet');
 
-  const maxArchiveBytes = Number(options.maxArchiveBytes) > 0 ? Number(options.maxArchiveBytes) : 0;
-  let outputBytes = 0;
-  let aborted = false;
-  const out = fs.createWriteStream(part, { mode: 0o600 });
-  const counter = new (require('stream').Transform)({
-    transform(chunk, _enc, cb) {
-      outputBytes += chunk.length;
-      if (maxArchiveBytes && outputBytes > maxArchiveBytes) {
-        aborted = true;
-        return cb(httpError(400, 'Backup exceeds the configured storage quota'));
-      }
-      cb(null, chunk);
-    },
+  let targetPaths = [];
+  let worldDirs = [];
+  if (kind === 'world') {
+    worldDirs = await collectWorldDirs(serverDir, levelName);
+    if (!worldDirs.length) throw httpError(400, 'No world folder found to back up yet');
+    targetPaths = worldDirs;
+  } else {
+    let entries;
+    try { entries = await fsp.readdir(serverDir); } catch { throw httpError(400, 'Server folder is missing'); }
+    const secretExcludes = new Set(['.env', '.env.local', '.git', 'restic.key', 'session.secret', 'auth.json', 'playit.json', 'initial-password.txt', 'id_rsa', 'panel.json']);
+    targetPaths = entries.filter((name) => !FULL_EXCLUDES.has(name) && !EXCLUDED_NAMES.has(name) && !secretExcludes.has(name.toLowerCase()) && !name.toLowerCase().startsWith('.env.'));
+    if (!targetPaths.length) throw httpError(400, 'Nothing to back up yet');
+  }
+
+  log(`Creating deduplicated ${kind} backup…`);
+  const tags = [kind, `id:${id}`];
+  if (options.auto) tags.push('auto');
+  if (options.loader) tags.push(`loader:${String(options.loader).slice(0, 24)}`);
+  if (options.mcVersion) tags.push(`mc:${String(options.mcVersion).slice(0, 24)}`);
+
+  const r = await restic.backupPaths(dataDir, {
+    rootDir: serverDir,
+    paths: targetPaths,
+    tags,
+    excludes: [
+      '**/.DS_Store', '**/session.lock', '**/*.tmp', '**/*.tmp-*',
+      '**/.env', '**/.env.*', '**/.git', '**/restic.key', '**/session.secret',
+      '**/auth.json', '**/playit.json', '**/initial-password.txt', '**/id_rsa', '**/panel.json',
+    ],
+    log,
   });
-  // Level 4 is noticeably lighter on CPU than level 6 while staying close in
-  // archive size, which reduces contention with a running Minecraft server.
-  const gzip = zlib.createGzip({ level: 4 });
-  counter.pipe(gzip).pipe(out);
 
-  const write = async (buf) => {
-    if (aborted) throw httpError(400, 'Backup exceeds the configured storage quota');
-    if (!gzip.write(buf)) await once(gzip, 'drain');
+  const meta = {
+    id,
+    type: kind,
+    engine: 'restic',
+    resticId: r.resticId,
+    shortId: r.shortId,
+    createdAt: new Date().toISOString(),
+    sizeBytes: r.dataAdded,
+    originalBytes: r.totalBytesProcessed,
+    fileCount: r.totalFilesProcessed,
+    filesNew: r.filesNew,
+    filesChanged: r.filesChanged,
+    filesUnmodified: r.filesUnmodified,
+    label: typeof options.label === 'string' ? options.label.slice(0, 120) : '',
+    auto: Boolean(options.auto),
+    levelName,
+    worldDirs: kind === 'world' ? worldDirs : [],
+    mcVersion: options.mcVersion || null,
+    loader: options.loader || null,
   };
-
-  let fileCount = 0;
-  let totalSourceBytes = 0;
-  try {
-    for (const item of items) {
-      if (item.type === 'dir') {
-        await write(buildHeader(item.rel + '/', 'dir', 0, item.mtime));
-        continue;
-      }
-      await write(buildHeader(item.rel, 'file', item.size, item.mtime));
-      const full = path.join(serverDir, item.rel);
-      const rs = fs.createReadStream(full);
-      let written = 0;
-      try {
-        for await (const chunk of rs) {
-          if (written >= item.size) break;
-          const allowed = Math.min(chunk.length, item.size - written);
-          written += allowed;
-          await write(allowed === chunk.length ? chunk : chunk.subarray(0, allowed));
-        }
-      } finally {
-        rs.destroy();
-      }
-      if (written < item.size) {
-        // File shrank while we were reading it; zero-pad so the archive stays valid.
-        const zeros = Buffer.alloc(Math.min(item.size - written, 1024 * 1024));
-        let left = item.size - written;
-        while (left > 0) {
-          const n = Math.min(left, zeros.length);
-          await write(zeros.subarray(0, n));
-          left -= n;
-        }
-      }
-      const padding = (BLOCK - (item.size % BLOCK)) % BLOCK;
-      if (padding) await write(Buffer.alloc(padding));
-      fileCount++;
-      totalSourceBytes += item.size;
-    }
-    await write(Buffer.alloc(BLOCK * 2));
-    gzip.end();
-    await Promise.race([
-      once(out, 'finish'),
-      new Promise((_, reject) => out.once('error', reject)),
-    ]);
-  } catch (err) {
-    try {
-      gzip.destroy();
-    } catch {
-      /* ignore */
-    }
-    try {
-      out.destroy();
-    } catch {
-      /* ignore */
-    }
-    await fsp.rm(part, { force: true }).catch(() => {});
-    throw err;
-  }
-
-  try {
-    const stat = await fsp.stat(part);
-    await fsp.rename(part, paths.archive);
-    const meta = {
-      id,
-      type: kind,
-      createdAt: new Date().toISOString(),
-      sizeBytes: stat.size,
-      originalBytes: totalSourceBytes,
-      fileCount,
-      label: typeof options.label === 'string' ? options.label.slice(0, 120) : '',
-      auto: Boolean(options.auto),
-      levelName,
-      worldDirs: kind === 'world' ? items.filter((i) => !i.rel.includes('/')).map((i) => i.rel) : [],
-      mcVersion: options.mcVersion || null,
-      loader: options.loader || null,
-    };
-    await writeJson(paths.meta, meta, 0o600);
-    return meta;
-  } catch (err) {
-    await fsp.rm(part, { force: true }).catch(() => {});
-    throw err;
-  }
+  await writeJson(paths.meta, meta, 0o600);
+  return meta;
 }
 
 async function listBackups(dataDir, options = {}) {
@@ -341,16 +287,44 @@ async function listBackups(dataDir, options = {}) {
       meta = null;
     }
     if (isMetaOnly) {
-      // Composite full backups (snapshot + world backup) only have a manifest json.
-      if (!meta || !meta.composite || !meta.snapshotId || !meta.worldBackupId) continue;
+      if (meta && meta.composite && meta.snapshotId && meta.worldBackupId) {
+        seen.add(id);
+        referencedParts.add(meta.worldBackupId);
+        out.push({
+          id,
+          type: 'full',
+          composite: true,
+          engine: meta.engine === 'restic' || meta.fullResticId ? 'restic' : 'legacy',
+          resticId: meta.fullResticId || meta.resticId || null,
+          fullResticId: meta.fullResticId || null,
+          shortId: meta.shortId || (meta.fullResticId ? meta.fullResticId.slice(0, 8) : null),
+          snapshotId: meta.snapshotId,
+          worldBackupId: meta.worldBackupId,
+          createdAt: meta.createdAt || new Date().toISOString(),
+          sizeBytes: Number(meta.sizeBytes) || 0,
+          originalBytes: Number(meta.originalBytes) || 0,
+          fileCount: Number(meta.fileCount) || 0,
+          label: meta.label || '',
+          auto: Boolean(meta.auto),
+          levelName: meta.levelName || 'world',
+          worldDirs: Array.isArray(meta.worldDirs) ? meta.worldDirs : [],
+          mcVersion: meta.mcVersion || null,
+          loader: meta.loader || null,
+          loaderVersion: meta.loaderVersion || null,
+        });
+        continue;
+      }
+      if (!meta || meta.engine !== 'restic' || !meta.resticId) continue;
       seen.add(id);
-      referencedParts.add(meta.worldBackupId);
       out.push({
         id,
-        type: 'full',
-        composite: true,
-        snapshotId: meta.snapshotId,
-        worldBackupId: meta.worldBackupId,
+        type: meta.type === 'full' ? 'full' : 'world',
+        composite: false,
+        engine: 'restic',
+        resticId: meta.resticId,
+        shortId: meta.shortId || meta.resticId.slice(0, 8),
+        snapshotId: meta.snapshotId || null,
+        worldBackupId: meta.worldBackupId || null,
         createdAt: meta.createdAt || new Date().toISOString(),
         sizeBytes: Number(meta.sizeBytes) || 0,
         originalBytes: Number(meta.originalBytes) || 0,
@@ -376,6 +350,7 @@ async function listBackups(dataDir, options = {}) {
       id,
       type: meta && meta.type === 'full' ? 'full' : 'world',
       composite: Boolean(meta && meta.composite),
+      engine: 'legacy',
       snapshotId: (meta && meta.snapshotId) || null,
       worldBackupId: (meta && meta.worldBackupId) || null,
       createdAt: (meta && meta.createdAt) || stat.mtime.toISOString(),
@@ -396,7 +371,7 @@ async function listBackups(dataDir, options = {}) {
   return filtered;
 }
 
-async function createCompositeFullRecord(dataDir, { snapshot, worldBackup, label = '', auto = false }) {
+async function createCompositeFullRecord(dataDir, { snapshot, worldBackup, fullRestic = null, label = '', auto = false }) {
   const id = formatBackupId();
   const dir = backupDir(dataDir);
   await ensureDir(dir);
@@ -405,12 +380,17 @@ async function createCompositeFullRecord(dataDir, { snapshot, worldBackup, label
     id,
     type: 'full',
     composite: true,
+    engine: snapshot.engine === 'restic' && worldBackup.engine === 'restic' ? 'restic' : 'legacy',
+    fullResticId: fullRestic ? fullRestic.resticId : null,
+    // Keep resticId null on composite backups when fullRestic fails so callers fall back cleanly to `-world`.
+    resticId: fullRestic ? fullRestic.resticId : null,
+    shortId: fullRestic ? fullRestic.shortId : (worldBackup.shortId || null),
     snapshotId: snapshot.id,
     worldBackupId: worldBackup.id,
     createdAt: new Date().toISOString(),
-    sizeBytes: (Number(snapshot.sizeBytes) || 0) + (Number(worldBackup.sizeBytes) || 0),
-    originalBytes: (Number(snapshot.originalBytes) || 0) + (Number(worldBackup.originalBytes) || 0),
-    fileCount: (Number(snapshot.fileCount) || 0) + (Number(worldBackup.fileCount) || 0),
+    sizeBytes: (Number(snapshot.sizeBytes) || 0) + (Number(worldBackup.sizeBytes) || 0) + (fullRestic ? Number(fullRestic.dataAdded) || 0 : 0),
+    originalBytes: fullRestic ? (Number(fullRestic.totalBytesProcessed) || 0) : ((Number(snapshot.originalBytes) || 0) + (Number(worldBackup.originalBytes) || 0)),
+    fileCount: fullRestic ? (Number(fullRestic.totalFilesProcessed) || 0) : ((Number(snapshot.fileCount) || 0) + (Number(worldBackup.fileCount) || 0)),
     label: typeof label === 'string' ? label.slice(0, 120) : '',
     auto: Boolean(auto),
     levelName: worldBackup.levelName || 'world',
@@ -425,74 +405,166 @@ async function createCompositeFullRecord(dataDir, { snapshot, worldBackup, label
 
 async function getBackup(dataDir, idRaw) {
   const id = validateBackupId(idRaw);
-  const paths = backupPaths(dataDir, id);
-  let stat = null;
-  try {
-    stat = await fsp.stat(paths.archive);
-  } catch {
-    stat = null;
-  }
   const backups = await listBackups(dataDir, { includeParts: true });
   const meta = backups.find((b) => b.id === id);
   if (meta) return meta;
-  if (!stat) throw httpError(404, 'Backup not found');
-  return { id, type: 'world', createdAt: stat.mtime.toISOString(), sizeBytes: stat.size, label: '', auto: false };
+  throw httpError(404, 'Backup not found');
 }
 
-async function deleteBackup(dataDir, idRaw) {
+async function deleteBackup(dataDir, idRaw, options = {}) {
   const id = validateBackupId(idRaw);
   const paths = backupPaths(dataDir, id);
   let meta = null;
   try { meta = await readJson(paths.meta, null); } catch { meta = null; }
   let existed = false;
+  // Compute restic snapshot IDs and part backup IDs still referenced by surviving backups
+  const survivors = (await listBackups(dataDir, { includeParts: true })).filter((b) => b.id !== id);
+  const keepResticIds = new Set();
+  const keepPartIds = new Set();
+  for (const s of survivors) {
+    if (s.fullResticId) keepResticIds.add(s.fullResticId);
+    if (s.engine === 'restic' && s.resticId) keepResticIds.add(s.resticId);
+    if (s.composite && s.worldBackupId && /^backup-[A-Za-z0-9_-]{6,80}$/.test(s.worldBackupId)) {
+      keepPartIds.add(s.worldBackupId);
+      const wm = await readJson(backupPaths(dataDir, s.worldBackupId).meta, null).catch(() => null);
+      if (wm && wm.engine === 'restic' && wm.resticId) keepResticIds.add(wm.resticId);
+    }
+  }
+  const toForget = [];
+  if (meta && meta.fullResticId && !keepResticIds.has(meta.fullResticId)) toForget.push(meta.fullResticId);
+  if (meta && meta.engine === 'restic' && meta.resticId && !keepResticIds.has(meta.resticId)) toForget.push(meta.resticId);
+  let wp = null;
+  if (meta && meta.composite && meta.worldBackupId && /^backup-[A-Za-z0-9_-]{6,80}$/.test(meta.worldBackupId) && !keepPartIds.has(meta.worldBackupId)) {
+    wp = backupPaths(dataDir, meta.worldBackupId);
+    const wMeta = await readJson(wp.meta, null).catch(() => null);
+    if (wMeta && wMeta.engine === 'restic' && wMeta.resticId && !keepResticIds.has(wMeta.resticId)) {
+      toForget.push(wMeta.resticId);
+    }
+  }
+  // Forget restic snapshots BEFORE deleting metadata so failures don't silently orphan data.
+  if (toForget.length && options.skipForget !== true) {
+    const uniq = [...new Set(toForget)];
+    await restic.forgetSnapshots(dataDir, uniq, { prune: options.prune !== false, log: options.log || (() => {}) });
+    existed = true;
+  }
   try { await fsp.access(paths.archive); existed = true; } catch { /* ignore */ }
   try { await fsp.access(paths.meta); existed = true; } catch { /* ignore */ }
   await fsp.rm(paths.archive, { force: true }).catch(() => {});
   await fsp.rm(paths.meta, { force: true }).catch(() => {});
-  // If this was a composite full backup, clean up its internal world archive part
-  // (software snapshots live in .panel/snapshots/ and remain independent).
-  if (meta && meta.composite && meta.worldBackupId && /^backup-[A-Za-z0-9_-]{6,80}$/.test(meta.worldBackupId)) {
-    const wp = backupPaths(dataDir, meta.worldBackupId);
+  if (wp) {
     await fsp.rm(wp.archive, { force: true }).catch(() => {});
     await fsp.rm(wp.meta, { force: true }).catch(() => {});
   }
   if (!existed) throw httpError(404, 'Backup not found');
-  return { deleted: id };
+  return { deleted: id, forgotten: toForget };
 }
 
-async function pruneBackups(dataDir, { maxBackups = 10, quotaBytes = 0, log = () => {} } = {}) {
-  const backups = await listBackups(dataDir);
-  const removed = [];
-  const remove = async (b, reason) => {
+async function migrateLegacyBackups(dataDir, { log = () => {} } = {}) {
+  const list = await listBackups(dataDir, { includeParts: true });
+  const legacy = list.filter((b) => !b.composite && b.engine === 'legacy');
+  const migrated = [];
+  for (const b of legacy) {
+    const paths = backupPaths(dataDir, b.id);
+    const tmpRoot = path.join(dataDir, 'tmp', `migrate-bk-${crypto.randomBytes(5).toString('hex')}`);
+    await ensureDir(tmpRoot);
     try {
-      await deleteBackup(dataDir, b.id);
-      removed.push({ id: b.id, reason, sizeBytes: b.sizeBytes });
-      log(`Pruned backup ${b.id} (${reason})`, 'debug');
-    } catch {
-      /* ignore */
+      log(`Migrating legacy backup ${b.id} into restic…`);
+      await extractTarGz(paths.archive, tmpRoot, { log, maxTotalBytes: 50 * 1024 * 1024 * 1024 });
+      const entries = await fsp.readdir(tmpRoot);
+      if (!entries.length) continue;
+      const tags = [b.type === 'full' ? 'full' : 'world', `id:${b.id}`, 'migrated'];
+      if (b.auto) tags.push('auto');
+      if (b.loader) tags.push(`loader:${String(b.loader).slice(0, 24)}`);
+      if (b.mcVersion) tags.push(`mc:${String(b.mcVersion).slice(0, 24)}`);
+      const r = await restic.backupPaths(dataDir, {
+        rootDir: tmpRoot,
+        paths: entries,
+        tags,
+        timeIso: b.createdAt,
+        log,
+      });
+      await writeJson(paths.meta, {
+        ...b,
+        engine: 'restic',
+        resticId: r.resticId,
+        shortId: r.shortId,
+        sizeBytes: r.dataAdded,
+        originalBytes: r.totalBytesProcessed || b.originalBytes || b.sizeBytes,
+        fileCount: r.totalFilesProcessed || b.fileCount,
+      }, 0o600);
+      await fsp.rm(paths.archive, { force: true }).catch(() => {});
+      migrated.push(b.id);
+    } finally {
+      await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
     }
-  };
-  // Prefer dropping automatic backups first, then oldest manual ones.
-  const countOrder = [...backups].sort((a, b) => {
-    if (a.auto !== b.auto) return a.auto ? -1 : 1;
-    return Date.parse(a.createdAt) - Date.parse(b.createdAt);
-  });
+  }
+  return migrated;
+}
+
+async function pruneBackups(dataDir, { maxBackups = 10, quotaBytes = 0, protectIds = [], log = () => {} } = {}) {
+  const backups = await listBackups(dataDir);
+  const protectedSet = new Set((protectIds || []).filter(Boolean));
+  const removed = [];
+  const victims = [];
+  // Prefer dropping automatic backups first, then oldest manual ones (never drop protected IDs).
+  const countOrder = [...backups]
+    .filter((b) => !protectedSet.has(b.id) && (!b.worldBackupId || !protectedSet.has(b.worldBackupId)))
+    .sort((a, b) => {
+      if (a.auto !== b.auto) return a.auto ? -1 : 1;
+      return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+    });
   let remaining = [...backups];
   while (remaining.length > Math.max(1, maxBackups)) {
     const victim = countOrder.find((b) => remaining.some((r) => r.id === b.id));
     if (!victim) break;
-    await remove(victim, 'retention count');
+    victims.push({ b: victim, reason: 'retention count' });
     remaining = remaining.filter((b) => b.id !== victim.id);
   }
   if (quotaBytes > 0) {
-    let total = remaining.reduce((sum, b) => sum + b.sizeBytes, 0);
+    // Compare against backup logical size sum so standalone software snapshots in the shared restic
+    // repo don't trigger over-pruning all backups down to 1 when rawBytes exceeds backupQuotaBytes.
+    let total = remaining.reduce((sum, b) => sum + (Number(b.sizeBytes) || 0), 0);
     for (const b of countOrder) {
-      if (total <= quotaBytes) break;
+      if (total <= quotaBytes || remaining.length <= 1) break;
       if (!remaining.some((r) => r.id === b.id)) continue;
-      await remove(b, 'storage quota');
+      victims.push({ b, reason: 'storage quota' });
       remaining = remaining.filter((r) => r.id !== b.id);
-      total -= b.sizeBytes;
+      total = Math.max(0, total - (Number(b.sizeBytes) || 0));
     }
+  }
+  // Forget restic snapshots BEFORE deleting metadata so failures never orphan chunks!
+  // Never forget a restic snapshot or delete a worldBackupId still referenced by a surviving backup.
+  const keepIds = new Set();
+  const keepPartIds = new Set();
+  for (const r of remaining) {
+    if (r.fullResticId) keepIds.add(r.fullResticId);
+    if (r.engine === 'restic' && r.resticId) keepIds.add(r.resticId);
+    if (r.composite && r.worldBackupId && /^backup-[A-Za-z0-9_-]{6,80}$/.test(r.worldBackupId)) {
+      keepPartIds.add(r.worldBackupId);
+      const wMeta = await readJson(backupPaths(dataDir, r.worldBackupId).meta, null).catch(() => null);
+      if (wMeta && wMeta.engine === 'restic' && wMeta.resticId) keepIds.add(wMeta.resticId);
+    }
+  }
+  const allToForget = [];
+  for (const { b } of victims) {
+    if (b.fullResticId && !keepIds.has(b.fullResticId)) allToForget.push(b.fullResticId);
+    if (b.engine === 'restic' && b.resticId && !keepIds.has(b.resticId)) allToForget.push(b.resticId);
+    if (b.composite && b.worldBackupId && /^backup-[A-Za-z0-9_-]{6,80}$/.test(b.worldBackupId) && !keepPartIds.has(b.worldBackupId)) {
+      const wMeta = await readJson(backupPaths(dataDir, b.worldBackupId).meta, null).catch(() => null);
+      if (wMeta && wMeta.engine === 'restic' && wMeta.resticId && !keepIds.has(wMeta.resticId)) {
+        allToForget.push(wMeta.resticId);
+      }
+    }
+  }
+  if (allToForget.length) {
+    await restic.forgetSnapshots(dataDir, [...new Set(allToForget)], { prune: true, log });
+  }
+  for (const { b, reason } of victims) {
+    try {
+      await deleteBackup(dataDir, b.id, { skipForget: true });
+      removed.push({ id: b.id, reason, sizeBytes: b.sizeBytes });
+      log(`Pruned backup ${b.id} (${reason})`, 'debug');
+    } catch { /* ignore */ }
   }
   return removed;
 }
@@ -512,8 +584,9 @@ function parseOctal(buf, start, len) {
 }
 
 function normalizeTarPath(raw) {
-  const str = String(raw || '').replace(/\\/g, '/');
-  if (!str || str.includes('\0') || str.startsWith('/') || /^[A-Za-z]:/.test(str)) {
+  let str = String(raw || '').replace(/\\/g, '/');
+  while (str.startsWith('./')) str = str.slice(2);
+  if (!str || str === '.' || str.includes('\0') || str.startsWith('/') || /^[A-Za-z]:/.test(str)) {
     throw httpError(400, 'Archive contains an unsafe path');
   }
   const parts = str.split('/').filter((p) => p && p !== '.');
@@ -528,7 +601,10 @@ async function extractTarGz(archivePath, destDir, options = {}) {
   const maxEntries = Number(options.maxEntries) > 0 ? Number(options.maxEntries) : 300000;
   await ensureDir(destDir);
   const rootResolved = path.resolve(destDir);
-  const source = fs.createReadStream(archivePath).pipe(zlib.createGunzip({ chunkSize: 128 * 1024 }));
+  const rawStream = fs.createReadStream(archivePath);
+  const gunzip = zlib.createGunzip({ chunkSize: 128 * 1024 });
+  rawStream.on('error', (err) => gunzip.destroy(err));
+  const source = rawStream.pipe(gunzip);
 
   let buf = Buffer.alloc(0);
   let state = 'header';
@@ -600,7 +676,8 @@ async function extractTarGz(archivePath, destDir, options = {}) {
             break;
           }
           let name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
-          const prefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+          const magic = header.subarray(257, 263).toString('ascii');
+          const prefix = magic.startsWith('ustar') ? header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '') : '';
           if (prefix) name = `${prefix}/${name}`;
           const size = parseOctal(header, 124, 12);
           const typeflag = String.fromCharCode(header[156] || 48);
@@ -631,6 +708,7 @@ async function extractTarGz(archivePath, destDir, options = {}) {
             name = pendingPaxPath;
             pendingPaxPath = null;
           }
+          const rawIsDir = /[\\/]$/.test(name);
           const rel = normalizeTarPath(name);
           if (rel === 'mcpanel-backup.json') {
             // Reserved metadata path; simply consume and skip.
@@ -638,7 +716,7 @@ async function extractTarGz(archivePath, destDir, options = {}) {
           } else {
             entries++;
             if (entries > maxEntries) throw httpError(400, 'Archive contains too many entries');
-            if (typeflag === '5' || rel.endsWith('/')) {
+            if (typeflag === '5' || rawIsDir) {
               await ensureParents(rel);
               await fsp.mkdir(safeJoin(rel), { recursive: true, mode: 0o755 });
               directories.add(rel);
@@ -650,6 +728,11 @@ async function extractTarGz(archivePath, destDir, options = {}) {
                 const existing = await fsp.lstat(full);
                 if (existing.isSymbolicLink() || existing.isDirectory()) {
                   await fsp.rm(full, { recursive: true, force: true });
+                  if (existing.isDirectory()) {
+                    for (const d of [...directories]) {
+                      if (d === rel || d.startsWith(rel + '/')) directories.delete(d);
+                    }
+                  }
                 }
               } catch {
                 /* new file */
@@ -715,6 +798,9 @@ async function extractTarGz(archivePath, destDir, options = {}) {
   } catch (err) {
     if (current && current.fh) await current.fh.close().catch(() => {});
     throw err;
+  } finally {
+    try { rawStream.destroy(); } catch {}
+    try { gunzip.destroy(); } catch {}
   }
   if (state === 'data' || state === 'pad') {
     if (current && current.fh) await current.fh.close().catch(() => {});
@@ -836,7 +922,7 @@ async function extractZip(archivePath, destDir, options = {}) {
     }
     if (cdOffset + cdSize > fileSize) throw httpError(400, 'ZIP central directory is corrupt');
     if (entriesTotal > maxEntries) throw httpError(400, 'Archive contains too many entries');
-    if (cdSize > 128 * 1024 * 1024) throw httpError(400, 'ZIP central directory is too large');
+    if (cdSize > 32 * 1024 * 1024) throw httpError(400, 'ZIP central directory is too large');
     const cd = Buffer.alloc(cdSize);
     await fh.read(cd, 0, cdSize, cdOffset);
     await ensureDir(destDir);
@@ -908,29 +994,64 @@ async function extractZip(archivePath, destDir, options = {}) {
       const localExtraLen = lh.readUInt16LE(28);
       const dataStart = localOffset + 30 + localNameLen + localExtraLen;
       if (dataStart + compSize > fileSize) throw httpError(400, 'ZIP entry data is truncated');
-      const compressed = Buffer.alloc(compSize);
-      if (compSize > 0) await fh.read(compressed, 0, compSize, dataStart);
-      let data;
-      if (method === 0) {
-        data = compressed;
-      } else {
-        try {
-          data = zlib.inflateRawSync(compressed, { maxOutputLength: Math.max(1, uncompSize + 1) });
-        } catch (err) {
-          throw httpError(400, `Could not decompress ZIP entry: ${err.message}`);
-        }
-      }
-      if (data.length !== uncompSize) throw httpError(400, 'ZIP entry size mismatch');
-      if (crc32(data) !== crcExpected) throw httpError(400, 'ZIP entry checksum mismatch');
       await ensureParents(rel);
       const full = safeJoin(rel);
       try {
         const existing = await fsp.lstat(full);
-        if (existing.isSymbolicLink() || existing.isDirectory()) await fsp.rm(full, { recursive: true, force: true });
+        if (existing.isSymbolicLink() || existing.isDirectory()) {
+          await fsp.rm(full, { recursive: true, force: true });
+          if (existing.isDirectory()) {
+            for (const d of [...directories]) {
+              if (d === rel || d.startsWith(rel + '/')) directories.delete(d);
+            }
+          }
+        }
       } catch {
         /* new file */
       }
-      await fsp.writeFile(full, data, { mode: 0o644 });
+      if (method === 8 && compSize === 0) throw httpError(400, 'Corrupt deflated ZIP entry (empty compressed stream)');
+      // Stream entry directly to disk with incremental CRC32 & size check (no huge heap buffers!)
+      if (!crcTable) {
+        crcTable = new Int32Array(256);
+        for (let n = 0; n < 256; n++) {
+          let c = n;
+          for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+          crcTable[n] = c;
+        }
+      }
+      let outLen = 0;
+      let crc = -1;
+      const checker = new (require('stream').Transform)({
+        transform(chunk, _enc, cb) {
+          outLen += chunk.length;
+          if (outLen > uncompSize) return cb(httpError(400, 'ZIP entry expands beyond declared size'));
+          for (let i = 0; i < chunk.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ chunk[i]) & 0xff];
+          cb(null, chunk);
+        },
+      });
+      const entryIn = compSize > 0
+        ? fs.createReadStream(archivePath, { start: dataStart, end: dataStart + compSize - 1, autoClose: true })
+        : require('stream').Readable.from([]);
+      const outStream = fs.createWriteStream(full, { mode: 0o644 });
+      const { pipeline } = require('stream/promises');
+      try {
+        if (method === 0) {
+          await pipeline(entryIn, checker, outStream);
+        } else {
+          await pipeline(entryIn, zlib.createInflateRaw(), checker, outStream);
+        }
+      } catch (err) {
+        await fsp.rm(full, { force: true }).catch(() => {});
+        throw httpError(400, `Could not extract ZIP entry: ${err.message}`);
+      }
+      if (outLen !== uncompSize) {
+        await fsp.rm(full, { force: true }).catch(() => {});
+        throw httpError(400, 'ZIP entry size mismatch');
+      }
+      if (((crc ^ -1) >>> 0) !== crcExpected) {
+        await fsp.rm(full, { force: true }).catch(() => {});
+        throw httpError(400, 'ZIP entry checksum mismatch');
+      }
       off = next;
     }
     if (entries < entriesTotal) throw httpError(400, 'ZIP archive is truncated');
@@ -1089,6 +1210,7 @@ module.exports = {
   listBackups,
   getBackup,
   deleteBackup,
+  migrateLegacyBackups,
   pruneBackups,
   archiveSize,
   extractTarGz,

@@ -27,15 +27,18 @@ function checkUrl(raw, validator) {
 
 async function fetchWithRedirects(rawUrl, validator, options = {}) {
   let current = checkUrl(rawUrl, validator).toString();
+  let curHeaders = { ...(options.headers || {}) };
+  let curMethod = options.method || 'GET';
+  let curBody = options.body;
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     const res = await fetch(current, {
-      method: options.method || 'GET',
+      method: curMethod,
       headers: {
         'User-Agent': USER_AGENT,
         Accept: options.accept || '*/*',
-        ...(options.headers || {}),
+        ...curHeaders,
       },
-      body: options.body,
+      body: curBody,
       redirect: 'manual',
       signal: AbortSignal.timeout(options.timeoutMs || 20000),
     });
@@ -44,8 +47,19 @@ async function fetchWithRedirects(rawUrl, validator, options = {}) {
       const loc = res.headers.get('location');
       if (!loc) throw httpError(502, 'Upstream returned an invalid redirect');
       if (res.body) await res.body.cancel().catch(() => {});
+      const prevOrigin = new URL(current).origin;
       current = new URL(loc, current).toString();
       checkUrl(current, validator);
+      // Strip sensitive headers on cross-origin redirect
+      if (new URL(current).origin !== prevOrigin) {
+        for (const k of Object.keys(curHeaders)) {
+          if (/^(authorization|cookie|proxy-authorization)$/i.test(k)) delete curHeaders[k];
+        }
+      }
+      if ((res.status === 301 || res.status === 302 || res.status === 303) && curMethod !== 'GET' && curMethod !== 'HEAD') {
+        curMethod = 'GET';
+        curBody = undefined;
+      }
       continue;
     }
     return { res, finalUrl: current };
@@ -54,6 +68,7 @@ async function fetchWithRedirects(rawUrl, validator, options = {}) {
 }
 
 async function readBodyLimited(res, maxBytes) {
+  if (!res.body) return Buffer.alloc(0);
   const len = Number(res.headers.get('content-length') || 0);
   if (len && len > maxBytes) throw httpError(502, 'Upstream response is too large');
   const chunks = [];
@@ -126,9 +141,13 @@ async function downloadToFile(rawUrl, destPath, validator, options = {}) {
     throw httpError(502, 'File is larger than the allowed limit');
   }
 
+  const ALLOWED_HASHES = new Set(['sha1', 'sha256', 'sha512']);
   const wanted = Object.entries(options.hashes || {}).filter(([, v]) => typeof v === 'string' && v);
   const hashers = {};
-  for (const [algo] of wanted) hashers[algo] = crypto.createHash(algo);
+  for (const [algo] of wanted) {
+    if (!ALLOWED_HASHES.has(algo)) throw httpError(400, `Unsupported hash algorithm: ${algo}`);
+    hashers[algo] = crypto.createHash(algo);
+  }
 
   let size = 0;
   const counter = new (require('stream').Transform)({
@@ -145,8 +164,9 @@ async function downloadToFile(rawUrl, destPath, validator, options = {}) {
     await fsp.mkdir(require('path').dirname(destPath), { recursive: true });
     await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(tmp, { mode: 0o644 }));
     for (const [algo, expected] of wanted) {
-      const actual = hashers[algo].digest('hex').toLowerCase();
-      if (actual !== expected.toLowerCase()) {
+      const actualBuf = Buffer.from(hashers[algo].digest('hex').toLowerCase());
+      const expBuf = Buffer.from(expected.toLowerCase());
+      if (actualBuf.length !== expBuf.length || !crypto.timingSafeEqual(actualBuf, expBuf)) {
         throw httpError(502, `Checksum verification failed (${algo})`);
       }
     }

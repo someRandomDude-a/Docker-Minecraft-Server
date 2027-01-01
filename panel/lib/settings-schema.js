@@ -155,7 +155,7 @@ const SCHEMA = {
   // ---------------- World ----------------
   'level-name': {
     category: 'world', label: 'Level / world folder name', type: 'string', default: 'world', maxLength: 80, restartRequired: true,
-    pattern: '^[A-Za-z0-9._-]{1,80}$', patternHint: 'Letters, numbers, dot, underscore or dash only.',
+    pattern: '^(?!\\.+$)[A-Za-z0-9._-]{1,80}$', patternHint: 'Letters, numbers, dot, underscore or dash only (cannot be "." or "..").',
     description: 'Folder name containing the main world. Changing this starts/uses a different world.',
   },
   'level-seed': {
@@ -336,7 +336,7 @@ for (const [key, meta] of Object.entries(SCHEMA)) {
 }
 
 function fieldMeta(key) {
-  return SCHEMA[key] || {
+  return (Object.prototype.hasOwnProperty.call(SCHEMA, key) ? SCHEMA[key] : null) || {
     key,
     category: 'custom',
     label: key,
@@ -358,7 +358,9 @@ function normalizeOutgoingValue(key, value) {
   else if (value === null || value === undefined) str = '';
   else if (typeof value !== 'string') throw httpError(400, `Invalid value for ${key}`);
   if (str.length > 2048) throw httpError(400, `Value for ${key} is too long`);
-  if (/[\0\r\n]/.test(str)) throw httpError(400, `Invalid characters in ${key}`);
+  // Allow literal \n only for MOTD (two-line server list description); reject NUL/CR everywhere
+  const badRe = key === 'motd' ? /[\0\r]/ : /[\0\r\n]/;
+  if (badRe.test(str)) throw httpError(400, `Invalid characters in ${key}`);
   return str;
 }
 
@@ -379,7 +381,9 @@ function validateSettingValue(key, value) {
     return String(n);
   }
   if (meta.type === 'number') {
-    const n = Number(str.trim());
+    const trimmed = str.trim();
+    if (!trimmed) throw httpError(400, `${meta.label} must be a number`);
+    const n = Number(trimmed);
     if (!Number.isFinite(n)) throw httpError(400, `${meta.label} must be a number`);
     if (meta.min !== undefined && n < meta.min) throw httpError(400, `${meta.label} must be at least ${meta.min}`);
     if (meta.max !== undefined && n > meta.max) throw httpError(400, `${meta.label} must be at most ${meta.max}`);
@@ -414,7 +418,7 @@ function getSchema() {
 }
 
 function describeSettings(settings) {
-  const fields = settings.entries.map((key) => {
+  return settings.entries.map((key) => {
     const meta = fieldMeta(key);
     return {
       key,
@@ -423,10 +427,6 @@ function describeSettings(settings) {
       changed: meta.default !== undefined && String(meta.default) !== String(settings.properties[key]),
     };
   });
-  for (const field of fields) {
-    if (!SCHEMA[field.key]) field.meta = fieldMeta(field.key);
-  }
-  return fields;
 }
 
 module.exports = {

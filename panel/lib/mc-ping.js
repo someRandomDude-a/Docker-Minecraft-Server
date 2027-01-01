@@ -27,10 +27,11 @@ function readVarInt(buf, offset) {
   let result = 0;
   while (true) {
     if (offset + numRead >= buf.length) return null;
+    if (numRead >= 5) throw new Error('VarInt too big');
     const read = buf[offset + numRead];
+    if (numRead === 4 && (read & 0xf0) !== 0) throw new Error('VarInt too big');
     result |= (read & 0x7f) << (7 * numRead);
     numRead++;
-    if (numRead > 5) throw new Error('VarInt too big');
     if ((read & 0x80) === 0) break;
   }
   return { value: result, size: numRead };
@@ -47,22 +48,22 @@ function packPacket(packetId, dataBuf) {
   return Buffer.concat([writeVarInt(body.length), body]);
 }
 
-function motdToText(desc) {
-  if (!desc) return '';
+function motdToText(desc, depth = 0) {
+  if (!desc || depth > 16) return '';
   if (typeof desc === 'string') return desc.replace(/§[0-9a-fk-or]/gi, '').trim();
-  if (Array.isArray(desc)) return desc.map(motdToText).join('');
+  if (Array.isArray(desc)) return desc.slice(0, 64).map((x) => motdToText(x, depth + 1)).join('');
   if (typeof desc === 'object') {
     let out = typeof desc.text === 'string' ? desc.text : '';
-    if (Array.isArray(desc.extra)) out += desc.extra.map(motdToText).join('');
+    if (Array.isArray(desc.extra)) out += desc.extra.slice(0, 64).map((x) => motdToText(x, depth + 1)).join('');
     return out.replace(/§[0-9a-fk-or]/gi, '').trim();
   }
   return '';
 }
 
-function motdToFormatted(desc) {
-  if (!desc) return '';
+function motdToFormatted(desc, depth = 0) {
+  if (!desc || depth > 16) return '';
   if (typeof desc === 'string') return desc.trim();
-  if (Array.isArray(desc)) return desc.map(motdToFormatted).join('');
+  if (Array.isArray(desc)) return desc.slice(0, 64).map((x) => motdToFormatted(x, depth + 1)).join('');
   if (typeof desc === 'object') {
     const colorMap = {
       black: '§0', dark_blue: '§1', dark_green: '§2', dark_aqua: '§3',
@@ -83,7 +84,7 @@ function motdToFormatted(desc) {
     if (desc.strikethrough === true) prefix += '§m';
     if (desc.obfuscated === true) prefix += '§k';
     let out = typeof desc.text === 'string' ? desc.text : '';
-    if (Array.isArray(desc.extra)) out += desc.extra.map(motdToFormatted).join('');
+    if (Array.isArray(desc.extra)) out += desc.extra.slice(0, 64).map((x) => motdToFormatted(x, depth + 1)).join('');
     return prefix + out;
   }
   return '';
@@ -100,8 +101,10 @@ function pingServer(host, port = 25565, timeoutMs = 1500) {
     };
 
     const startedAt = Date.now();
-    const socket = net.createConnection({ host: String(host), port: Number(port) || 25565 });
+    const safePort = Math.max(1, Math.min(65535, Math.floor(Number(port) || 25565)));
+    const socket = net.createConnection({ host: String(host), port: safePort });
     let buffer = Buffer.alloc(0);
+    const MAX_SLP_BUFFER = 512 * 1024;
 
     const timer = setTimeout(() => done({ online: false }), timeoutMs);
     if (timer.unref) timer.unref();
@@ -118,7 +121,7 @@ function pingServer(host, port = 25565, timeoutMs = 1500) {
 
     socket.on('connect', () => {
       const portBuf = Buffer.alloc(2);
-      portBuf.writeUInt16BE(Math.max(1, Math.min(65535, Number(port) || 25565)), 0);
+      portBuf.writeUInt16BE(safePort, 0);
       const handshakeData = Buffer.concat([
         writeVarInt(767), // Modern protocol version hint (ignored by status query)
         writeString(host),
@@ -130,10 +133,18 @@ function pingServer(host, port = 25565, timeoutMs = 1500) {
     });
 
     socket.on('data', (chunk) => {
+      if (buffer.length + chunk.length > MAX_SLP_BUFFER) {
+        clearTimeout(timer);
+        return done({ online: false });
+      }
       buffer = Buffer.concat([buffer, chunk]);
       try {
         const lenInfo = readVarInt(buffer, 0);
         if (!lenInfo) return;
+        if (lenInfo.value < 0 || lenInfo.value > MAX_SLP_BUFFER) {
+          clearTimeout(timer);
+          return done({ online: false });
+        }
         const totalNeeded = lenInfo.size + lenInfo.value;
         if (buffer.length < totalNeeded) return;
         let offset = lenInfo.size;
@@ -144,7 +155,7 @@ function pingServer(host, port = 25565, timeoutMs = 1500) {
         }
         offset += idInfo.size;
         const strLenInfo = readVarInt(buffer, offset);
-        if (!strLenInfo) {
+        if (!strLenInfo || strLenInfo.value < 0 || offset + strLenInfo.size + strLenInfo.value > totalNeeded) {
           clearTimeout(timer);
           return done({ online: false });
         }
@@ -156,14 +167,16 @@ function pingServer(host, port = 25565, timeoutMs = 1500) {
         const sample = Array.isArray(players.sample)
           ? players.sample.map((p) => (p && typeof p.name === 'string' ? p.name : null)).filter(Boolean).slice(0, 12)
           : [];
-        const rawFav = parsed && typeof parsed.favicon === 'string' && parsed.favicon.startsWith('data:image/png;base64,') && parsed.favicon.length < 180000
+        const rawFav = parsed && typeof parsed.favicon === 'string' && parsed.favicon.length < 180000 && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(parsed.favicon)
           ? parsed.favicon
           : null;
+        const pOn = Number(players.online);
+        const pMax = Number(players.max);
         done({
           online: true,
           latencyMs: Math.max(0, Date.now() - startedAt),
-          playersOnline: Number(players.online) || 0,
-          playersMax: Number(players.max) || 0,
+          playersOnline: Number.isFinite(pOn) && pOn >= 0 ? Math.floor(pOn) : 0,
+          playersMax: Number.isFinite(pMax) && pMax >= 0 ? Math.floor(pMax) : 0,
           playerSample: sample,
           versionName: parsed && parsed.version && typeof parsed.version.name === 'string' ? parsed.version.name : null,
           motd: motdToText(parsed && parsed.description).slice(0, 200),

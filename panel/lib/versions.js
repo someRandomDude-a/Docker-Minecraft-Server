@@ -123,9 +123,13 @@ async function finalizeInstall(serverDir, meta, args) {
 function runProcess(cmd, args, { cwd, onLine, timeoutMs = 600000 }) {
   return new Promise((resolve, reject) => {
     const tail = [];
+    const safeEnv = {};
+    for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'JAVA_HOME', 'USER']) {
+      if (process.env[k] !== undefined) safeEnv[k] = process.env[k];
+    }
     let child;
     try {
-      child = spawn(cmd, args, { cwd, env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(cmd, args, { cwd, env: safeEnv, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (err) {
       return reject(err);
     }
@@ -146,32 +150,31 @@ function runProcess(cmd, args, { cwd, onLine, timeoutMs = 600000 }) {
       finish(new Error(`Process timed out after ${Math.round(timeoutMs / 1000)}s`));
     }, timeoutMs);
     if (timer.unref) timer.unref();
+    const { StringDecoder } = require('string_decoder');
+    const dec = new StringDecoder('utf8');
     let buf = '';
+    const emitLine = (line) => {
+      if (!line.trim()) return;
+      tail.push(line);
+      if (tail.length > 60) tail.shift();
+      if (onLine) { try { onLine(line); } catch { /* ignore */ } }
+    };
     const handle = (chunk) => {
-      buf += chunk.toString('utf8');
+      buf += dec.write(chunk);
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() || '';
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        tail.push(line);
-        if (tail.length > 60) tail.shift();
-        if (onLine) {
-          try {
-            onLine(line);
-          } catch {
-            /* ignore */
-          }
-        }
+      for (const line of lines) emitLine(line);
+      if (buf.length > 8192) {
+        emitLine(buf.slice(0, 8192));
+        buf = '';
       }
     };
     child.stdout.on('data', handle);
     child.stderr.on('data', handle);
     child.on('error', (err) => finish(err));
     child.on('close', (code) => {
-      if (buf.trim()) {
-        tail.push(buf);
-        if (onLine) onLine(buf);
-      }
+      buf += dec.end();
+      if (buf.trim()) emitLine(buf);
       finish(null, code);
     });
   });
@@ -217,10 +220,9 @@ async function installVanilla(serverDir, mcVersion, log) {
   const { data } = await fetchJson(entry.url, MOJANG);
   const server = data && data.downloads && data.downloads.server;
   if (!server || !server.url) throw httpError(502, 'This Minecraft version has no server download');
-  const sha1 = entry.sha1 && entry.sha1.length === 40 ? entry.sha1 : undefined;
   log('Downloading vanilla server jar…');
   await downloadToFile(server.url, path.join(serverDir, 'server.jar'), MOJANG, {
-    hashes: server.sha1 ? { sha1: server.sha1 } : sha1 ? { sha1 } : {},
+    hashes: server.sha1 ? { sha1: server.sha1 } : {},
     expectJar: true,
     maxBytes: 400 * 1024 * 1024,
     timeoutMs: 300000,
@@ -355,18 +357,22 @@ async function installForge(serverDir, mcVersion, forgeVersion, log) {
   const installerFile = path.join(paths.tmpDir, `forge-${coordinate}-installer.jar`);
   const url = `https://maven.minecraftforge.net/net/minecraftforge/forge/${encodeURIComponent(coordinate)}/forge-${encodeURIComponent(coordinate)}-installer.jar`;
   log(`Downloading Forge ${coordinate} installer…`);
-  await downloadToFile(url, installerFile, FORGE, {
-    expectJar: true,
-    maxBytes: 150 * 1024 * 1024,
-    timeoutMs: 300000,
-  });
-  log('Running Forge installer (this can take several minutes)…');
-  const result = await runProcess('java', ['-jar', installerFile, '--installServer'], {
-    cwd: serverDir,
-    onLine: (line) => log(line),
-    timeoutMs: 900000,
-  });
-  await fsp.rm(installerFile, { force: true }).catch(() => {});
+  let result;
+  try {
+    await downloadToFile(url, installerFile, FORGE, {
+      expectJar: true,
+      maxBytes: 150 * 1024 * 1024,
+      timeoutMs: 300000,
+    });
+    log('Running Forge installer (this can take several minutes)…');
+    result = await runProcess('java', ['-jar', installerFile, '--installServer'], {
+      cwd: serverDir,
+      onLine: (line) => log(line),
+      timeoutMs: 900000,
+    });
+  } finally {
+    await fsp.rm(installerFile, { force: true }).catch(() => {});
+  }
   if (result.code !== 0) {
     const tail = result.tail.slice(-8).join('\n');
     throw httpError(500, `Forge installer failed (exit ${result.code}). ${tail}`);
@@ -447,18 +453,22 @@ async function installNeoForge(serverDir, mcVersion, version, log) {
   const installerFile = path.join(paths.tmpDir, `neoforge-${version}-installer.jar`);
   const url = `https://maven.neoforged.net/releases/net/neoforged/neoforge/${encodeURIComponent(version)}/neoforge-${encodeURIComponent(version)}-installer.jar`;
   log(`Downloading NeoForge ${version} installer…`);
-  await downloadToFile(url, installerFile, NEOFORGE, {
-    expectJar: true,
-    maxBytes: 150 * 1024 * 1024,
-    timeoutMs: 300000,
-  });
-  log('Running NeoForge installer (this can take several minutes)…');
-  const result = await runProcess('java', ['-jar', installerFile, '--installServer'], {
-    cwd: serverDir,
-    onLine: (line) => log(line),
-    timeoutMs: 900000,
-  });
-  await fsp.rm(installerFile, { force: true }).catch(() => {});
+  let result;
+  try {
+    await downloadToFile(url, installerFile, NEOFORGE, {
+      expectJar: true,
+      maxBytes: 150 * 1024 * 1024,
+      timeoutMs: 300000,
+    });
+    log('Running NeoForge installer (this can take several minutes)…');
+    result = await runProcess('java', ['-jar', installerFile, '--installServer'], {
+      cwd: serverDir,
+      onLine: (line) => log(line),
+      timeoutMs: 900000,
+    });
+  } finally {
+    await fsp.rm(installerFile, { force: true }).catch(() => {});
+  }
   if (result.code !== 0) {
     const tail = result.tail.slice(-8).join('\n');
     throw httpError(500, `NeoForge installer failed (exit ${result.code}). ${tail}`);
@@ -562,6 +572,9 @@ async function installPaper(serverDir, mcVersion, buildId, log) {
 
 async function installVersion(serverDir, body, log) {
   const loader = String(body.loader || '').toLowerCase();
+  if (!['vanilla', 'fabric', 'forge', 'neoforge', 'paper'].includes(loader)) {
+    throw httpError(400, 'Unsupported server loader');
+  }
   const mcVersion = String(body.mcVersion || '');
   safeId(mcVersion, 'Minecraft version', 64);
   const paths = panelPaths(serverDir);
@@ -579,10 +592,8 @@ async function installVersion(serverDir, body, log) {
     meta = await installForge(serverDir, mcVersion, String(body.loaderVersion || ''), log);
   } else if (loader === 'neoforge') {
     meta = await installNeoForge(serverDir, mcVersion, String(body.loaderVersion || ''), log);
-  } else if (loader === 'paper') {
-    meta = await installPaper(serverDir, mcVersion, body.build, log);
   } else {
-    throw httpError(400, 'Unsupported server loader');
+    meta = await installPaper(serverDir, mcVersion, body.build, log);
   }
   return meta;
 }

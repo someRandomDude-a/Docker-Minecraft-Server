@@ -33,18 +33,30 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: 90s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          pids: 512
 
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:latest
+    image: tecnativa/docker-socket-proxy@sha256:db498882be4d6725fecebfe4654e69738ace919c783702d7116dd650aeeda57a
     container_name: ${PANEL_PAIR_ID:-minecraft-server-direct}-docker-socket-proxy
     environment:
       CONTAINERS: 1
+      IMAGES: 0
+      NETWORKS: 1
       POST: 1
       PING: 1
       VERSION: 1
       EVENTS: 0
       EXEC: 0
-      NETWORKS: 0
       VOLUMES: 0
       BUILD: 0
       AUTH: 0
@@ -56,6 +68,11 @@ services:
     networks:
       - mcpanel-docker-proxy
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     security_opt:
       - no-new-privileges:true
 

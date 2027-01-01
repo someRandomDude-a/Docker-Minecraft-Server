@@ -43,10 +43,17 @@ const ALLOWED_PREFIXES = [
   '/api/console/',
   '/api/files',
   '/api/resources',
+  '/api/sleep',
+  '/api/schedules',
 ];
 
 function isAllowedRemotePath(pathname) {
-  return ALLOWED_PREFIXES.some((p) => pathname === p || pathname.startsWith(p));
+  if (typeof pathname !== 'string' || !pathname.startsWith('/api/')) return false;
+  if (/\\|%2e|%2f|%5c/i.test(pathname)) return false;
+  return ALLOWED_PREFIXES.some((p) => {
+    if (p.endsWith('/')) return pathname.startsWith(p);
+    return pathname === p || pathname.startsWith(p + '/');
+  });
 }
 
 function getFleetKey() {
@@ -64,34 +71,67 @@ function verifyFleetKeyHeader(req) {
 
 class FleetProxy {
   constructor() {
-    // sessionId -> Map<pairId, { cookie, csrf, baseUrl, username, connectedAt }>
+    // sessionId -> Map<pairId, { cookie, csrf, baseUrl, username, connectedAt, lastUsedAt }>
     this.sessions = new Map();
+    this._sessionLastUsed = new Map();
+    this._sweepTimer = setInterval(() => this._pruneSessions(), 10 * 60 * 1000);
+    if (this._sweepTimer.unref) this._sweepTimer.unref();
+  }
+
+  _pruneSessions() {
+    const now = Date.now();
+    const MAX_IDLE_MS = 24 * 60 * 60 * 1000;
+    for (const [k, ts] of this._sessionLastUsed) {
+      if (now - ts > MAX_IDLE_MS) {
+        this._sessionLastUsed.delete(k);
+        this.sessions.delete(k);
+      }
+    }
+    while (this.sessions.size > 200) {
+      const oldest = this.sessions.keys().next().value;
+      if (!oldest) break;
+      this.sessions.delete(oldest);
+      this._sessionLastUsed.delete(oldest);
+    }
   }
 
   _bucket(sessionId) {
-    const key = String(sessionId || 'default');
+    if (!sessionId) throw httpError(401, 'Session key missing');
+    const key = String(sessionId);
     let map = this.sessions.get(key);
     if (!map) {
+      this._pruneSessions();
       map = new Map();
       this.sessions.set(key, map);
     }
+    this._sessionLastUsed.set(key, Date.now());
     return map;
   }
 
   getSession(sessionId, pairId) {
-    const map = this.sessions.get(String(sessionId || 'default'));
-    return map ? map.get(pairId) || null : null;
+    if (!sessionId) return null;
+    const key = String(sessionId);
+    const map = this.sessions.get(key);
+    if (!map) return null;
+    this._sessionLastUsed.set(key, Date.now());
+    return map.get(pairId) || null;
   }
 
   clearSession(sessionId, pairId) {
-    const map = this.sessions.get(String(sessionId || 'default'));
+    if (!sessionId) return;
+    const key = String(sessionId);
+    const map = this.sessions.get(key);
     if (!map) return;
     if (pairId) map.delete(pairId);
-    else this.sessions.delete(String(sessionId || 'default'));
+    else {
+      this.sessions.delete(key);
+      this._sessionLastUsed.delete(key);
+    }
   }
 
   hashSessionKey(session) {
-    const raw = (session && session.token) || (session && session.csrf) || 'anon';
+    const raw = (session && session.token) || (session && session.csrf);
+    if (!raw) return null;
     return crypto.createHash('sha256').update(String(raw)).digest('hex').slice(0, 24);
   }
 
@@ -114,14 +154,24 @@ class FleetProxy {
         timeout: opts.timeoutMs || 10000,
       }, (res) => {
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let total = 0;
+        const MAX_JSON_RES = 4 * 1024 * 1024;
+        res.on('data', (c) => {
+          total += c.length;
+          if (total > MAX_JSON_RES) {
+            req.destroy(new Error('Remote JSON response too large'));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
+          const text = Buffer.concat(chunks, total).toString('utf8');
           let data = null;
           try { data = JSON.parse(text); } catch { data = null; }
           const setCookies = res.headers['set-cookie'] || [];
-          const cookie = setCookies.length ? String(setCookies[0]).split(';')[0] : '';
-          resolve({ status: res.statusCode || 500, data, text, cookie });
+          const sessCookie = setCookies.map((c) => String(c).split(';')[0]).find((c) => /^mcpanel_sess_/i.test(c))
+            || (setCookies.length ? String(setCookies[0]).split(';')[0] : '');
+          resolve({ status: res.statusCode || 500, data, text, cookie: sessCookie });
         });
       });
       req.on('timeout', () => { req.destroy(new Error('Remote server timed out')); });
@@ -232,29 +282,58 @@ class FleetProxy {
   }
 
   async proxyRequest(req, res, sessionKey, target, remotePathWithQuery) {
-    const parsedRemote = new URL(remotePathWithQuery, 'http://localhost');
-    if (!isAllowedRemotePath(parsedRemote.pathname)) {
-      throw httpError(404, 'Endpoint is not available for remote fleet proxy');
+    if (typeof remotePathWithQuery !== 'string' || !remotePathWithQuery.startsWith('/api/')) {
+      throw httpError(400, 'Invalid remote proxy path');
     }
-
+    // Validate traversal/backslash strictly on the PATHNAME portion so valid encoded query params (?path=config%2Ffoo.cfg) work!
+    const qIdx = remotePathWithQuery.indexOf('?');
+    const rawPathname = qIdx >= 0 ? remotePathWithQuery.slice(0, qIdx) : remotePathWithQuery;
+    if (/\\|%2e|%2f|%5c/i.test(rawPathname)) {
+      throw httpError(400, 'Invalid remote proxy path');
+    }
     let remoteSession = await this.ensureSession(sessionKey, target);
     if (!remoteSession) {
       const err = httpError(401, `Sign in to "${target.defaultName}" to manage it.`);
       err.fleetAuthRequired = true;
       throw err;
     }
+    const baseOrigin = new URL(target.baseUrl).origin;
+    const parsedRemote = new URL(remotePathWithQuery, baseOrigin);
+    if (parsedRemote.origin !== baseOrigin || !isAllowedRemotePath(parsedRemote.pathname)) {
+      throw httpError(404, 'Endpoint is not available for remote fleet proxy');
+    }
+
+    const isMutating = !['GET', 'HEAD'].includes(req.method.toUpperCase());
+    // Buffer small JSON mutating bodies so a 401 SSO refresh retry can replay them safely.
+    // Never buffer large/binary archive uploads like /api/import.
+    let bufferedBody = null;
+    const cl = Number(req.headers['content-length'] || 0);
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    const isBinaryUpload = parsedRemote.pathname === '/api/import' || ct.startsWith('multipart/') || ct.includes('octet-stream');
+    if (isMutating && !isBinaryUpload && cl >= 0 && cl <= 2 * 1024 * 1024) {
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > 2 * 1024 * 1024) {
+          throw httpError(413, 'Request body too large for buffered proxy');
+        }
+        chunks.push(chunk);
+      }
+      bufferedBody = Buffer.concat(chunks, total);
+    }
 
     const doProxy = (sess) => new Promise((resolve, reject) => {
-      const targetUrl = new URL(remotePathWithQuery, target.baseUrl);
+      const targetUrl = new URL(parsedRemote.pathname + parsedRemote.search, baseOrigin);
       const mod = targetUrl.protocol === 'https:' ? https : http;
-      const isMutating = !['GET', 'HEAD'].includes(req.method.toUpperCase());
       const headers = {
         Cookie: sess.cookie,
         Accept: req.headers.accept || '*/*',
       };
       if (isMutating) headers['X-CSRF-Token'] = sess.csrf;
       if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
-      if (req.headers['content-length']) headers['Content-Length'] = req.headers['content-length'];
+      if (bufferedBody !== null) headers['Content-Length'] = bufferedBody.length;
+      else if (req.headers['content-length']) headers['Content-Length'] = req.headers['content-length'];
 
       const proxyReq = mod.request(targetUrl, {
         method: req.method,
@@ -264,10 +343,11 @@ class FleetProxy {
         const status = proxyRes.statusCode || 502;
         if (status === 401 && parsedRemote.pathname !== '/api/events') {
           proxyRes.resume();
+          try { if (isMutating && bufferedBody === null) req.unpipe(proxyReq); } catch {}
           return resolve({ authExpired: true });
         }
         const outHeaders = {};
-        for (const h of ['content-type', 'content-length', 'content-disposition', 'cache-control', 'x-accel-buffering']) {
+        for (const h of ['content-type', 'content-length', 'content-disposition', 'cache-control', 'x-accel-buffering', 'etag', 'content-security-policy']) {
           if (proxyRes.headers[h] !== undefined) outHeaders[h] = proxyRes.headers[h];
         }
         if (parsedRemote.pathname === '/api/events') {
@@ -277,27 +357,48 @@ class FleetProxy {
         res.writeHead(status, outHeaders);
         proxyRes.pipe(res);
         proxyRes.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
-        req.on('close', () => { try { proxyReq.destroy(); } catch { /* ignore */ } });
+        settled = true;
         resolve({ authExpired: false });
       });
 
-      proxyReq.on('error', reject);
+      let settled = false;
+      const fail = (err) => { if (settled) return; settled = true; reject(err); };
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          try { proxyReq.destroy(new Error('Client disconnected')); } catch { /* ignore */ }
+          fail(new Error('Client disconnected'));
+        }
+      };
+      const onReqErr = () => {
+        try { proxyReq.destroy(new Error('Request stream error')); } catch { /* ignore */ }
+        fail(new Error('Request stream error'));
+      };
+      res.on('close', onClientClose);
+      req.on('error', onReqErr);
+      proxyReq.on('close', () => {
+        res.off('close', onClientClose);
+        req.off('error', onReqErr);
+      });
+      proxyReq.on('error', fail);
       proxyReq.on('timeout', () => { proxyReq.destroy(new Error('Remote server request timed out')); });
 
-      if (isMutating) req.pipe(proxyReq);
+      if (bufferedBody !== null) proxyReq.end(bufferedBody);
+      else if (isMutating) req.pipe(proxyReq);
       else proxyReq.end();
     });
 
     let result = await doProxy(remoteSession);
     if (result && result.authExpired) {
       this.clearSession(sessionKey, target.pairId);
-      // Try automatic SSO refresh once before asking the user to sign in again.
-      const refreshed = await this.trySso(sessionKey, target);
-      if (refreshed) {
-        result = await doProxy(refreshed);
-        if (!result.authExpired) return;
+      const canRetry = !isMutating || bufferedBody !== null;
+      if (canRetry) {
+        const refreshed = await this.trySso(sessionKey, target);
+        if (refreshed) {
+          result = await doProxy(refreshed);
+          if (!result.authExpired) return;
+        }
       }
-      if (!res.writableEnded) {
+      if (!res.headersSent && !res.writableEnded) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ error: `Session expired for "${target.defaultName}". Sign in again.`, fleetAuthRequired: true }));
       }

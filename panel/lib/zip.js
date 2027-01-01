@@ -18,12 +18,16 @@ const LFH_SIG = 0x04034b50;
 const MAX_ENTRY_BYTES = 32 * 1024 * 1024;
 const MAX_ENTRIES = 100000;
 
+const MAX_CD_BYTES = 16 * 1024 * 1024;
+
 function safeEntryName(name) {
   const s = String(name || '').replace(/\\/g, '/');
-  if (!s || s.includes('\0') || s.startsWith('/') || s.startsWith('..') || s.includes('/../') || s === '..') {
+  if (!s || s.includes('\0') || s.startsWith('/') || /^[A-Za-z]:/.test(s)) {
     return null;
   }
-  return s;
+  const parts = s.split('/').filter((p) => p !== '' && p !== '.');
+  if (!parts.length || parts.some((p) => p === '..')) return null;
+  return parts.join('/');
 }
 
 class ZipReader {
@@ -62,13 +66,15 @@ class ZipReader {
   }
 
   async readBuffer(name, maxBytes = MAX_ENTRY_BYTES) {
+    const fd = this.fd;
+    if (!fd) throw new Error('ZIP reader is closed');
     const entry = this.entries.get(name);
     if (!entry) return null;
-    if (entry.uncompressedSize > maxBytes) {
+    if (entry.uncompressedSize > maxBytes || entry.compressedSize > (entry.method === 0 ? maxBytes : Math.max(maxBytes * 2, 1024 * 1024))) {
       throw new Error(`ZIP entry too large: ${name}`);
     }
     const lfh = Buffer.alloc(30);
-    const { bytesRead } = await this.fd.read(lfh, 0, 30, entry.localOffset);
+    const { bytesRead } = await fd.read(lfh, 0, 30, entry.localOffset);
     if (bytesRead < 30 || lfh.readUInt32LE(0) !== LFH_SIG) {
       throw new Error(`Corrupt local header for ${name}`);
     }
@@ -80,14 +86,16 @@ class ZipReader {
     }
     const raw = Buffer.alloc(entry.compressedSize);
     if (entry.compressedSize > 0) {
-      await readExact(this.fd, raw, entry.compressedSize, dataOffset);
+      await readExact(fd, raw, entry.compressedSize, dataOffset);
     }
     if (entry.method === 0) {
       if (raw.length > maxBytes) throw new Error(`ZIP entry exceeds limit: ${name}`);
       return raw;
     }
     if (entry.method === 8) {
-      return zlib.inflateRawSync(raw, { maxOutputLength: maxBytes });
+      return await new Promise((resolve, reject) => {
+        zlib.inflateRaw(raw, { maxOutputLength: maxBytes }, (err, out) => (err ? reject(err) : resolve(out)));
+      });
     }
     throw new Error(`Unsupported ZIP compression method ${entry.method} for ${name}`);
   }
@@ -138,11 +146,18 @@ async function parseCentralDirectory(fh, fileSize) {
   }
   if (eocdPos === -1) throw new Error('ZIP EOCD record not found');
 
+  const diskNo = tail.readUInt16LE(eocdPos + 4);
+  const cdDisk = tail.readUInt16LE(eocdPos + 6);
   const totalEntries = tail.readUInt16LE(eocdPos + 10);
   const cdSize = tail.readUInt32LE(eocdPos + 12);
   const cdOffset = tail.readUInt32LE(eocdPos + 16);
 
+  if (diskNo !== 0 || cdDisk !== 0) throw new Error('Multi-disk ZIP archives are not supported');
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('ZIP64 archives are not supported by ZipReader');
+  }
   if (totalEntries > MAX_ENTRIES) throw new Error('ZIP archive has too many entries');
+  if (cdSize > MAX_CD_BYTES) throw new Error('ZIP central directory too large');
   if (cdOffset + cdSize > fileSize) throw new Error('Invalid ZIP central directory bounds');
 
   const cd = Buffer.alloc(cdSize);
@@ -151,7 +166,8 @@ async function parseCentralDirectory(fh, fileSize) {
   const entries = new Map();
   let pos = 0;
   while (pos + 46 <= cdSize) {
-    if (cd.readUInt32LE(pos) !== CDH_SIG) break;
+    if (entries.size >= MAX_ENTRIES) throw new Error('ZIP archive has too many entries');
+    if (cd.readUInt32LE(pos) !== CDH_SIG) throw new Error('Corrupt ZIP central directory header');
     const method = cd.readUInt16LE(pos + 10);
     const compressedSize = cd.readUInt32LE(pos + 20);
     const uncompressedSize = cd.readUInt32LE(pos + 24);
@@ -159,11 +175,14 @@ async function parseCentralDirectory(fh, fileSize) {
     const extraLen = cd.readUInt16LE(pos + 30);
     const commentLen = cd.readUInt16LE(pos + 32);
     const localOffset = cd.readUInt32LE(pos + 42);
+    const recEnd = pos + 46 + fnLen + extraLen + commentLen;
+    if (recEnd > cdSize) throw new Error('Truncated ZIP central directory entry');
+    if (localOffset + 30 > fileSize) throw new Error('Invalid ZIP local header offset');
     const rawName = cd.toString('utf8', pos + 46, pos + 46 + fnLen);
-    pos += 46 + fnLen + extraLen + commentLen;
-    if (rawName.endsWith('/')) continue;
+    pos = recEnd;
+    if (/[\\/]$/.test(rawName)) continue;
     const name = safeEntryName(rawName);
-    if (!name) continue;
+    if (!name || entries.has(name)) continue;
     entries.set(name, {
       name,
       method,

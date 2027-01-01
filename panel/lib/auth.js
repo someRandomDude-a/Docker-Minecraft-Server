@@ -19,14 +19,14 @@ function deriveCookieName(instanceId) {
 }
 
 function parseCookies(header) {
-  const out = {};
+  const out = Object.create(null);
   if (!header) return out;
   for (const part of header.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (!k) continue;
+    if (!k || Object.prototype.hasOwnProperty.call(out, k)) continue;
     try {
       out[k] = decodeURIComponent(v);
     } catch {
@@ -36,8 +36,24 @@ function parseCookies(header) {
   return out;
 }
 
-function scrypt(password, salt) {
-  return crypto.scryptSync(String(password), salt, 64, SCRYPT);
+let _activeScrypt = 0;
+const _scryptQueue = [];
+function scryptAsync(password, salt) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      _activeScrypt += 1;
+      crypto.scrypt(String(password), salt, 64, SCRYPT, (err, key) => {
+        _activeScrypt -= 1;
+        const next = _scryptQueue.shift();
+        if (next) next();
+        if (err) reject(err);
+        else resolve(key);
+      });
+    };
+    if (_activeScrypt < 4) run();
+    else if (_scryptQueue.length >= 64) reject(httpError(429, 'Server busy authenticating; please retry shortly'));
+    else _scryptQueue.push(run);
+  });
 }
 
 class Auth {
@@ -53,9 +69,11 @@ class Auth {
     this.salt = null;
     this.hash = null;
     this.revoked = new Map();
+    this.revokedBefore = 0;
     this.loginAttempts = new Map();
     this.generatedPassword = null;
     this.envPassword = config.password || null;
+    this.trustProxy = config.trustProxy === true || config.trustProxy === 'true' || process.env.PANEL_TRUST_PROXY === 'true';
     // Instance-scoped cookie name prevents collisions across multiple panels on localhost:<port>.
     this.cookieName = config.cookieName || deriveCookieName(config.instanceId || this.dataDir);
   }
@@ -68,7 +86,7 @@ class Auth {
     if (this.envPassword) {
       // Keep the stored hash stable across restarts when the env password is unchanged.
       if (stored) {
-        const candidate = scrypt(this.envPassword, stored.salt);
+        const candidate = await scryptAsync(this.envPassword, stored.salt);
         const expected = Buffer.from(stored.hash, 'hex');
         if (expected.length === candidate.length && crypto.timingSafeEqual(candidate, expected)) {
           this.salt = stored.salt;
@@ -77,7 +95,7 @@ class Auth {
       }
       if (!this.hash) {
         this.salt = crypto.randomBytes(16).toString('hex');
-        this.hash = scrypt(this.envPassword, this.salt).toString('hex');
+        this.hash = (await scryptAsync(this.envPassword, this.salt)).toString('hex');
         await writeJson(this.authFile, { salt: this.salt, hash: this.hash, updatedAt: new Date().toISOString() });
         await fsp.rm(this.initialPasswordFile, { force: true }).catch(() => {});
       }
@@ -87,7 +105,7 @@ class Auth {
     } else {
       this.salt = crypto.randomBytes(16).toString('hex');
       this.generatedPassword = crypto.randomBytes(18).toString('base64url');
-      this.hash = scrypt(this.generatedPassword, this.salt).toString('hex');
+      this.hash = (await scryptAsync(this.generatedPassword, this.salt)).toString('hex');
       await writeJson(this.authFile, { salt: this.salt, hash: this.hash, updatedAt: new Date().toISOString() });
       await atomicWrite(
         this.initialPasswordFile,
@@ -129,11 +147,11 @@ class Auth {
     return crypto.createHmac('sha256', this.signingKey).update(`csrf:${token}`).digest('hex');
   }
 
-  checkCredentials(username, password) {
+  async checkCredentials(username, password) {
     const userOk = safeEqual(username, this.username);
     let passOk = false;
     try {
-      const candidate = scrypt(password, this.salt);
+      const candidate = await scryptAsync(password, this.salt);
       const expected = Buffer.from(this.hash, 'hex');
       passOk = expected.length === candidate.length && crypto.timingSafeEqual(candidate, expected);
     } catch {
@@ -145,8 +163,11 @@ class Auth {
   isSecureRequest(req) {
     if (this.forceSecure) return true;
     if (req.socket && req.socket.encrypted) return true;
-    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-    return proto === 'https';
+    if (this.trustProxy) {
+      const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      return proto === 'https';
+    }
+    return false;
   }
 
   cookieHeader(req, token, maxAgeSec) {
@@ -200,6 +221,7 @@ class Auth {
     }
     if (!payload || payload.sub !== this.username) return null;
     if (typeof payload.exp !== 'number' || payload.exp <= Date.now()) return null;
+    if (this.revokedBefore > 0 && payload.exp - this.sessionMs <= this.revokedBefore) return null;
     if (this.revoked.has(payload.jti)) return null;
     return payload;
   }
@@ -224,12 +246,27 @@ class Auth {
       if (this.revoked.size > 500) {
         const now = Date.now();
         for (const [jti, exp] of this.revoked) if (exp <= now) this.revoked.delete(jti);
+        while (this.revoked.size > 5000) {
+          const entry = this.revoked.entries().next().value;
+          if (!entry) break;
+          const [oldest, exp] = entry;
+          this.revoked.delete(oldest);
+          const issuedAt = Number(exp) - this.sessionMs;
+          if (Number.isFinite(issuedAt) && issuedAt > this.revokedBefore) this.revokedBefore = issuedAt;
+        }
       }
     }
   }
 
   // --- Login rate limiting (per client IP) ---
   clientIp(req) {
+    if (this.trustProxy) {
+      const realIp = String(req.headers['x-real-ip'] || '').trim();
+      if (realIp) return realIp.replace(/^::ffff:/, '');
+      // Use rightmost proxy-appended IP (prevents client spoofing via leftmost XFF entry)
+      const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) return parts[parts.length - 1].replace(/^::ffff:/, '');
+    }
     const ip = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
     return ip.replace(/^::ffff:/, '');
   }
@@ -248,6 +285,26 @@ class Auth {
 
   recordLoginFailure(ip) {
     const now = Date.now();
+    // Cap map size against memory exhaustion without evicting actively blocked IPs first.
+    if (this.loginAttempts.size > 1000) {
+      for (const [k, v] of this.loginAttempts) {
+        if ((!v.blockedUntil || v.blockedUntil <= now) && now - (v.firstAt || 0) > LOGIN_WINDOW_MS) {
+          this.loginAttempts.delete(k);
+        }
+      }
+      if (this.loginAttempts.size > 1000) {
+        for (const [k, v] of this.loginAttempts) {
+          if (!v.blockedUntil || v.blockedUntil <= now) {
+            this.loginAttempts.delete(k);
+            if (this.loginAttempts.size <= 1000) break;
+          }
+        }
+      }
+      if (this.loginAttempts.size > 2000) {
+        const oldest = this.loginAttempts.keys().next().value;
+        if (oldest) this.loginAttempts.delete(oldest);
+      }
+    }
     let entry = this.loginAttempts.get(ip);
     if (!entry || now - entry.firstAt > LOGIN_WINDOW_MS) {
       entry = { failures: 0, firstAt: now, blockedUntil: 0 };
@@ -255,11 +312,6 @@ class Auth {
     entry.failures += 1;
     if (entry.failures >= MAX_FAILURES) entry.blockedUntil = now + LOGIN_BLOCK_MS;
     this.loginAttempts.set(ip, entry);
-    if (this.loginAttempts.size > 2000) {
-      for (const [key, val] of this.loginAttempts) {
-        if (val.blockedUntil < now && now - val.firstAt > LOGIN_WINDOW_MS) this.loginAttempts.delete(key);
-      }
-    }
   }
 
   resetLoginFailures(ip) {

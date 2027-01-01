@@ -238,7 +238,7 @@ function stripMinecraft(id) {
 }
 
 function jsonTextToPlain(raw, depth = 0) {
-  if (raw === null || raw === undefined) return '';
+  if (depth > 16 || raw === null || raw === undefined) return '';
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"')) {
@@ -1104,7 +1104,7 @@ async function backupPlayerData(dataDir, uuid, file) {
   const dir = path.join(dataDir, 'player-backups');
   await ensureDir(dir);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const dest = path.join(dir, `${stamp}-${uuid}.dat`);
+  const dest = path.join(dir, `${stamp}-${crypto.randomBytes(3).toString('hex')}-${uuid}.dat`);
   await fsp.copyFile(file, dest);
   try {
     const names = (await fsp.readdir(dir)).filter((n) => n.endsWith(`-${uuid}.dat`)).sort();

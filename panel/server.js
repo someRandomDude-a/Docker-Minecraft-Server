@@ -15,18 +15,21 @@ const versions = require('./lib/versions');
 const modrinth = require('./lib/modrinth');
 const backups = require('./lib/backups');
 const snapshots = require('./lib/snapshots');
+const restic = require('./lib/restic');
 const storage = require('./lib/storage');
 const settingsSchema = require('./lib/settings-schema');
 const players = require('./lib/players');
 const mcAssets = require('./lib/mc-assets');
 const filesLib = require('./lib/files');
 const docker = require('./lib/docker');
+const { SleepProxy, DEFAULT_SLEEP_MOTD } = require('./lib/sleep-proxy');
+const { TaskScheduler } = require('./lib/scheduler');
 const { fetchBuffer, hostIs } = require('./lib/net');
 const { loadAddons } = require('./lib/addons');
 const { MetricsTracker } = require('./lib/metrics');
 const { FleetProxy, verifyFleetKeyHeader, getFleetKey } = require('./lib/fleet-proxy');
 const serverRegistry = require('./lib/servers');
-const { httpError, HttpError, AsyncLock, ensureDir, readJson, writeJson, plainObject } = require('./lib/util');
+const { httpError, HttpError, AsyncLock, ensureDir, readJson, writeJson, atomicWrite, plainObject } = require('./lib/util');
 
 const SERVER_DIR = path.resolve(process.env.SERVER_DIR || '/Server');
 const DATA_DIR = path.join(SERVER_DIR, '.panel');
@@ -37,7 +40,74 @@ const BIND = process.env.PANEL_BIND || '0.0.0.0';
 const START_SCRIPT = process.env.PANEL_START_SCRIPT || '/start.sh';
 const AUTO_START = process.env.PANEL_AUTO_START !== 'false';
 const AUTO_RESTART = process.env.PANEL_AUTO_RESTART !== 'false';
-const PANEL_VERSION = '3.2.0';
+const PANEL_VERSION = '4.0.0';
+const SLEEP_FILE = path.join(DATA_DIR, 'sleep.json');
+let sleepSettings = {
+  enabled: process.env.PANEL_SLEEP_ENABLED === 'true',
+  idleStopMinutes: Math.max(0, parseInt(process.env.PANEL_IDLE_STOP_MINUTES || '0', 10) || 0),
+  motd: DEFAULT_SLEEP_MOTD,
+  whitelistOnly: false,
+};
+let emptySinceAt = null;
+let lastPlayerActivityAt = 0;
+async function loadSleepSettings() {
+  const saved = await readJson(SLEEP_FILE, null).catch(() => null);
+  if (saved && typeof saved === 'object') {
+    if (typeof saved.enabled === 'boolean') sleepSettings.enabled = saved.enabled;
+    if (Number.isFinite(Number(saved.idleStopMinutes))) {
+      sleepSettings.idleStopMinutes = Math.max(0, Math.min(1440, Math.floor(Number(saved.idleStopMinutes))));
+    }
+    if (typeof saved.motd === 'string' && saved.motd.trim()) {
+      sleepSettings.motd = saved.motd.replace(/\r\n/g, '\n').replace(/\r/g, '\n').slice(0, 240);
+    }
+    if (typeof saved.whitelistOnly === 'boolean') sleepSettings.whitelistOnly = saved.whitelistOnly;
+  }
+  return sleepSettings;
+}
+function computeWakePhase() {
+  const st = pm.getStatus ? pm.getStatus() : {};
+  if (st.state === 'starting') return 'loading';
+  if (st.state === 'running') return 'ready';
+  if (sleepProxy.waking) return 'starting';
+  return 'sleeping';
+}
+const sleepProxy = new SleepProxy({
+  serverDir: SERVER_DIR,
+  getWakePhase: computeWakePhase,
+  onLog: (msg, level) => pm.activity(msg, level),
+  onWake: async () => {
+    await lock.run(async () => {
+      if (shuttingDown || activeJobId) {
+        sleepProxy.setWakePhase('sleeping');
+        return;
+      }
+      sleepProxy.setWakePhase('starting');
+      await sleepProxy.stop();
+      if (!pm.isAlive() && !activeJobId && !shuttingDown) await pm.start();
+    });
+  },
+});
+async function syncSleepProxy() {
+  sleepProxy.setOptions({
+    motd: sleepSettings.motd,
+    whitelistOnly: sleepSettings.whitelistOnly,
+  });
+  if (!sleepSettings.enabled || pm.isAlive()) {
+    await sleepProxy.stop();
+    return;
+  }
+  const props = await properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} }));
+  const port = Number(props.properties['server-port']) || 25565;
+  const maxPlayers = Number(props.properties['max-players']) || 20;
+  const inst = await getInstallInfoSafe();
+  await sleepProxy.start({
+    port,
+    maxPlayers,
+    versionLabel: inst && inst.mcVersion ? `${inst.mcVersion} (Sleeping)` : 'Sleeping',
+    motd: sleepSettings.motd,
+    whitelistOnly: sleepSettings.whitelistOnly,
+  });
+}
 const AUTO_STOP_SIBLING = process.env.PANEL_AUTO_STOP_CONTAINER === 'true'
   || (process.env.PANEL_AUTO_STOP_CONTAINER !== 'false' && Boolean(process.env.PANEL_PAIR_ID && process.env.PANEL_PAIR_ID !== 'minecraft-server'));
 let diskUsageCache = { at: 0, serverBytes: 0 };
@@ -67,6 +137,7 @@ const pm = new ProcessManager({
   startScript: START_SCRIPT,
   autoRestart: AUTO_RESTART,
   autoAcceptEula: process.env.PANEL_AUTO_ACCEPT_EULA !== 'false',
+  shouldProbeTps: () => (pm.onlinePlayers && pm.onlinePlayers.size > 0) || sseClients.size > 0,
 });
 
 let addons = {
@@ -84,15 +155,25 @@ const metrics = new MetricsTracker(DATA_DIR, async () => {
   const sys = await getSystemInfo(SERVER_DIR, srv.pid).catch(() => null);
   const props = await properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} }));
   const mem = sys && sys.memory;
-  const memPct = mem && mem.totalBytes ? (mem.usedBytes / mem.totalBytes) * 100 : 0;
+  const memLimit = (mem && (mem.limitBytes || mem.totalBytes)) || 0;
+  const memUsed = (mem && mem.usedBytes) || 0;
+  const memPct = memLimit ? Math.min(100, (memUsed / memLimit) * 100) : 0;
+  const rawCpu = sys && sys.process && typeof sys.process.cpuPercent === 'number'
+    ? sys.process.cpuPercent
+    : (sys && sys.cpu && typeof sys.cpu.percent === 'number' ? sys.cpu.percent : 0);
+  const cpuCores = Math.max(1, Number(sys && sys.cpuCount) || 1);
+  const cpuPct = Math.min(100, Math.max(0, rawCpu / cpuCores));
+  const tpsVal = (srv.tps && typeof srv.tps === 'object' && typeof srv.tps['1m'] === 'number')
+    ? srv.tps['1m']
+    : (typeof srv.tps === 'number' ? srv.tps : null);
   return {
     online: Boolean(srv.alive && srv.ready),
     players: Array.isArray(srv.onlinePlayers) ? srv.onlinePlayers.length : 0,
     maxPlayers: Number(props.properties['max-players']) || 20,
-    tps: typeof srv.tps === 'number' ? srv.tps : null,
+    tps: tpsVal,
     memPct,
-    memUsedBytes: mem ? mem.usedBytes || 0 : 0,
-    cpuPct: sys && sys.cpu && typeof sys.cpu.percent === 'number' ? sys.cpu.percent : 0,
+    memUsedBytes: memUsed,
+    cpuPct,
   };
 });
 
@@ -103,6 +184,7 @@ const SKIN_CACHE_TTL_MS = 6 * 3600 * 1000;
 const SKIN_CACHE_MAX = 256;
 const jobs = new Map();
 let activeJobId = null;
+let uploadInFlight = false;
 let nextAutoBackupAt = null;
 let autoBackupTimer = null;
 
@@ -120,6 +202,11 @@ function broadcast(event) {
   if (!sseClients.size) return;
   const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of sseClients) {
+    if (res.destroyed || res.writableEnded || res.writableLength > 1024 * 1024) {
+      sseClients.delete(res);
+      try { res.destroy(); } catch { /* ignore */ }
+      continue;
+    }
     try {
       res.write(payload);
     } catch {
@@ -128,7 +215,33 @@ function broadcast(event) {
   }
 }
 
-pm.on('event', (event) => broadcast(event));
+pm.on('event', (event) => {
+  if (event && (event.type === 'players' || event.type === 'player_join' || event.type === 'player_leave')) {
+    if (pm.onlinePlayers && pm.onlinePlayers.size > 0) lastPlayerActivityAt = Date.now();
+  }
+  broadcast(event);
+});
+
+const scheduler = new TaskScheduler(DATA_DIR, {
+  isRunning: () => pm.isAlive(),
+  getOnlineCount: () => (pm.onlinePlayers ? pm.onlinePlayers.size : 0),
+  isBusy: () => Boolean(activeJobId),
+  onLog: (msg, level) => pm.activity(msg, level),
+  runCommand: async (cmd) => {
+    pm.sendCommand(cmd);
+  },
+  runRestart: async (task) => {
+    const online = pm.onlinePlayers ? pm.onlinePlayers.size : 0;
+    if (task.announceRestart && online > 0) {
+      try {
+        pm.sendCommand('say [Panel] Scheduled restart in 10 seconds...');
+      } catch { /* ignore */ }
+      await new Promise((r) => setTimeout(r, 10000));
+    }
+    pm.activity(`Running scheduled restart: ${task.name}`, 'info');
+    await lock.run(() => pm.restart());
+  },
+});
 
 function publicJob(job) {
   return {
@@ -243,8 +356,7 @@ function setSecurityHeaders(req, res) {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
       "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
   );
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  if ((req.socket && req.socket.encrypted) || proto === 'https') {
+  if ((req.socket && req.socket.encrypted) || (auth.trustProxy && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https')) {
     res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
   }
 }
@@ -287,14 +399,20 @@ function receiveUpload(req, dest, maxBytes) {
         /* ignore */
       }
       out.destroy();
-      req.resume();
+      if (err && err.destroyReq) {
+        try { req.destroy(); } catch { /* ignore */ }
+      } else {
+        req.resume();
+      }
       reject(err);
     };
     req.on('data', (chunk) => {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        fail(httpError(413, 'Archive is larger than the configured upload limit'));
+        const err = httpError(413, 'Archive is larger than the configured upload limit');
+        err.destroyReq = true;
+        fail(err);
         return;
       }
       if (!out.write(chunk)) {
@@ -468,9 +586,10 @@ async function buildStatus(req) {
   const hostHeader = req ? String(req.headers.host || 'localhost').split(':')[0] : 'localhost';
   const job = activeJobId ? jobs.get(activeJobId) : null;
   return {
-    server,
+    server: { ...server, sleeping: sleepProxy.isActive(), waking: sleepProxy.waking },
     system,
     install,
+    sleep: { ...sleepSettings, ...sleepProxy.getStatus() },
     network: {
       serverPort,
       hostPort,
@@ -524,7 +643,7 @@ async function performSnapshot({ label = '', auto = false, linkedBackupId = null
   return snap;
 }
 
-async function performBackup({ kind = 'world', label = '', auto = false, log = () => {} } = {}) {
+async function performBackup({ kind = 'world', label = '', auto = false, protectIds = [], log = () => {} } = {}) {
   const settings = await storage.readPanelSettings(DATA_DIR);
   const backupKind = kind === 'full' ? 'full' : 'world';
   const lim = settings.storage;
@@ -575,18 +694,49 @@ async function performBackup({ kind = 'world', label = '', auto = false, log = (
         await snapshots.deleteSnapshot(DATA_DIR, snap.id).catch(() => {});
         throw err;
       }
+      let fullRestic = null;
+      try {
+        let srvEntries = await fsp.readdir(SERVER_DIR);
+        const secretNames = new Set(['.env', '.env.local', '.git', 'restic.key', 'session.secret', 'auth.json', 'playit.json', 'initial-password.txt', 'id_rsa', 'panel.json']);
+        srvEntries = srvEntries.filter((n) => n !== '.panel' && n !== 'logs' && n !== 'crash-reports' && n !== '.DS_Store' && n !== 'session.lock' && !secretNames.has(n.toLowerCase()) && !n.toLowerCase().startsWith('.env.'));
+        if (srvEntries.length) {
+          log('Step 3/3: Indexing full server snapshot for single-ZIP download…');
+          fullRestic = await restic.backupPaths(DATA_DIR, {
+            rootDir: SERVER_DIR,
+            paths: srvEntries,
+            tags: ['full-bundle', `mc:${metaInfo.mcVersion || 'unknown'}`],
+            excludes: [
+              '**/.DS_Store', '**/session.lock', '**/*.tmp', '**/*.tmp-*',
+              '**/.env', '**/.env.*', '**/.git', '**/restic.key', '**/session.secret',
+              '**/auth.json', '**/playit.json', '**/initial-password.txt', '**/id_rsa', '**/panel.json',
+            ],
+            log,
+          });
+        }
+      } catch (err) {
+        log(`Could not index full ZIP bundle (${err.message}); parts remain saved.`, 'warn');
+      }
       const meta = await backups.createCompositeFullRecord(DATA_DIR, {
         snapshot: snap,
         worldBackup: worldMeta,
+        fullRestic,
         label: baseLabel,
         auto,
       });
       const pruned = await backups.pruneBackups(DATA_DIR, {
         maxBackups: lim.maxBackups,
         quotaBytes: lim.backupQuotaBytes,
+        protectIds,
         log,
       });
+      if (lim.backupQuotaBytes > 0) {
+        const rs = await restic.getRepoStats(DATA_DIR, { force: true });
+        if (rs.rawBytes > lim.backupQuotaBytes) {
+          log(`Warning: restic repo (${Math.round(rs.rawBytes / 1048576)} MB) exceeds configured backup quota (${Math.round(lim.backupQuotaBytes / 1048576)} MB).`, 'warn');
+        }
+      }
       log(`Created full backup ${meta.id} (snapshot ${snap.id} + world ${worldMeta.id}).`, 'success');
+      storage.invalidateStorageCache(SERVER_DIR);
       if (pruned.length) log(`Pruned ${pruned.length} older backup${pruned.length === 1 ? '' : 's'}.`, 'info');
       return { ...meta, pruned: pruned.length };
     }
@@ -599,16 +749,26 @@ async function performBackup({ kind = 'world', label = '', auto = false, log = (
       loader: metaInfo.loader || null,
       maxArchiveBytes: lim.backupQuotaBytes > 0 ? lim.backupQuotaBytes : 0,
     });
-    if (lim.backupQuotaBytes > 0 && meta.sizeBytes > lim.backupQuotaBytes) {
-      await backups.deleteBackup(DATA_DIR, meta.id).catch(() => {});
-      throw httpError(400, 'Backup exceeds the configured backup storage quota.');
+    if (lim.backupQuotaBytes > 0) {
+      const rs = await restic.getRepoStats(DATA_DIR, { force: true });
+      if (rs.rawBytes > lim.backupQuotaBytes) {
+        // Attempt auto-prune first before rejecting
+        await backups.pruneBackups(DATA_DIR, { maxBackups: lim.maxBackups, quotaBytes: lim.backupQuotaBytes, protectIds, log });
+        const rsAfter = await restic.getRepoStats(DATA_DIR, { force: true });
+        if (rsAfter.rawBytes > lim.backupQuotaBytes) {
+          await backups.deleteBackup(DATA_DIR, meta.id).catch(() => {});
+          throw httpError(400, 'Backup exceeds the configured deduplicated backup storage quota.');
+        }
+      }
     }
     const pruned = await backups.pruneBackups(DATA_DIR, {
       maxBackups: lim.maxBackups,
       quotaBytes: lim.backupQuotaBytes,
+      protectIds,
       log,
     });
     log(`Created world backup ${meta.id} (${meta.fileCount} files, ${meta.sizeBytes} bytes).`, 'success');
+    storage.invalidateStorageCache(SERVER_DIR);
     if (pruned.length) log(`Pruned ${pruned.length} older backup${pruned.length === 1 ? '' : 's'}.`, 'info');
     return { ...meta, pruned: pruned.length };
   } finally {
@@ -672,23 +832,30 @@ async function restoreBackupJob(id, log) {
       kind: meta.type,
       label: `Before restoring ${meta.id}`,
       auto: true,
+      protectIds: [meta.id, meta.worldBackupId].filter(Boolean),
       log,
     });
   } catch (err) {
     log(`Skipped pre-restore safety backup: ${err.message}`, 'warn');
   }
   if (meta.composite && meta.snapshotId && meta.worldBackupId) {
-    log(`Restoring full backup ${meta.id}: software snapshot + world…`);
-    const snapRes = await snapshots.applySnapshot(SERVER_DIR, DATA_DIR, meta.snapshotId, {
-      log,
-      maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
-    });
+    log(`Restoring full backup ${meta.id}: verifying world archive before modifying server software…`);
     const worldMeta = await backups.getBackup(DATA_DIR, meta.worldBackupId);
     const tmpRoot = path.join(DATA_DIR, 'tmp', `restore-${crypto.randomBytes(6).toString('hex')}`);
     await ensureDir(tmpRoot);
     let worldRes;
+    let snapRes;
     try {
-      await backups.extractTarGz(backups.backupPaths(DATA_DIR, worldMeta.id).archive, tmpRoot, {
+      // Extract and verify world backup FIRST so a missing/corrupt world never leaves half-restored software
+      if (worldMeta.engine === 'restic' && worldMeta.resticId) {
+        await restic.restoreSnapshot(DATA_DIR, worldMeta.resticId, tmpRoot, { log });
+      } else {
+        await backups.extractTarGz(backups.backupPaths(DATA_DIR, worldMeta.id).archive, tmpRoot, {
+          log,
+          maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
+        });
+      }
+      snapRes = await snapshots.applySnapshot(SERVER_DIR, DATA_DIR, meta.snapshotId, {
         log,
         maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
       });
@@ -709,11 +876,16 @@ async function restoreBackupJob(id, log) {
   const tmpRoot = path.join(DATA_DIR, 'tmp', `restore-${crypto.randomBytes(6).toString('hex')}`);
   await ensureDir(tmpRoot);
   try {
-    log(`Extracting ${meta.type} backup ${meta.id}…`);
-    await backups.extractTarGz(backups.backupPaths(DATA_DIR, meta.id).archive, tmpRoot, {
-      log,
-      maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
-    });
+    if (meta.engine === 'restic' && meta.resticId) {
+      log(`Restoring ${meta.type} backup ${meta.id} from restic…`);
+      await restic.restoreSnapshot(DATA_DIR, meta.resticId, tmpRoot, { log });
+    } else {
+      log(`Extracting legacy ${meta.type} backup ${meta.id}…`);
+      await backups.extractTarGz(backups.backupPaths(DATA_DIR, meta.id).archive, tmpRoot, {
+        log,
+        maxTotalBytes: settings.storage.maxServerBytes > 0 ? settings.storage.maxServerBytes : 50 * 1024 * 1024 * 1024,
+      });
+    }
     const result = await backups.applyExtractedBackup(SERVER_DIR, tmpRoot, DATA_DIR, meta, log);
     // The EULA is always auto-accepted after restoring files as well.
     await properties.ensureEula(SERVER_DIR);
@@ -769,13 +941,30 @@ function startAutoBackupLoop() {
         nextAutoBackupAt = null;
         return;
       }
+      const savedSched = await readJson(scheduleFile(), null).catch(() => null);
+      const lastRunPrev = savedSched && Number.isFinite(Number(savedSched.lastRunAt)) ? Number(savedSched.lastRunAt) : 0;
+      if (shuttingDown || activeJobId) return;
       const lastRunAt = Date.now();
+      const prevNext = nextAutoBackupAt;
       nextAutoBackupAt = lastRunAt + settings.storage.autoBackupIntervalHours * 3600 * 1000;
-      await writeJson(scheduleFile(), { lastRunAt, nextRunAt: nextAutoBackupAt }, 0o600).catch(() => {});
+      if (settings.storage.autoBackupSkipIfIdle && lastRunPrev > 0) {
+        const curOnline = pm.onlinePlayers ? pm.onlinePlayers.size : 0;
+        if (curOnline === 0 && lastPlayerActivityAt <= lastRunPrev) {
+          await writeJson(scheduleFile(), { lastRunAt: lastRunPrev, lastSkippedAt: lastRunAt, nextRunAt: nextAutoBackupAt }, 0o600).catch(() => {});
+          pm.activity('Skipped scheduled backup (no player activity since last backup).', 'info');
+          return;
+        }
+      }
       const kind = settings.storage.autoBackupKind === 'full' ? 'full' : 'world';
-      startJob('backup', `Scheduled ${kind} backup`, async (log) => {
-        return performBackup({ kind, label: 'Scheduled backup', auto: true, log });
-      });
+      try {
+        startJob('backup', `Scheduled ${kind} backup`, async (log) => {
+          return performBackup({ kind, label: 'Scheduled backup', auto: true, log });
+        });
+        await writeJson(scheduleFile(), { lastRunAt, nextRunAt: nextAutoBackupAt }, 0o600).catch(() => {});
+      } catch (jobErr) {
+        nextAutoBackupAt = prevNext;
+        throw jobErr;
+      }
     } catch (err) {
       console.warn('[panel] Scheduled backup check failed:', err.message);
     }
@@ -795,7 +984,9 @@ async function getStorageOverview() {
       enabled: settings.storage.autoBackupEnabled,
       intervalHours: settings.storage.autoBackupIntervalHours,
       kind: settings.storage.autoBackupKind,
+      skipIfIdle: Boolean(settings.storage.autoBackupSkipIfIdle),
       nextRunAt: nextAutoBackupAt,
+      lastPlayerActivityAt: lastPlayerActivityAt || null,
     },
     limits: {
       backupQuotaBytes: settings.storage.backupQuotaBytes,
@@ -839,6 +1030,7 @@ async function getPlayersData() {
     syntax: directory.syntax,
     world: directory.world,
     onlineMode: directory.onlineMode,
+    whitelistEnabled: String(settings.properties['white-list']).toLowerCase() === 'true',
     serverRunning: pm.isAlive(),
   };
 }
@@ -858,9 +1050,16 @@ async function handleApi(req, res, url) {
 
   // Optional internal fleet SSO (only active when PANEL_FLEET_KEY >= 24 chars is set).
   if (pathname === '/api/fleet/sso' && method === 'POST') {
+    const ip = auth.clientIp(req);
+    const blockedMs = auth.loginBlocked(ip);
+    if (blockedMs > 0) {
+      throw httpError(429, `Too many failed attempts. Try again in ${Math.ceil(blockedMs / 1000)} seconds.`);
+    }
     if (!verifyFleetKeyHeader(req)) {
+      auth.recordLoginFailure(ip);
       throw httpError(401, 'Fleet SSO is not enabled or key mismatch');
     }
+    auth.resetLoginFailures(ip);
     const issued = auth.issueSession(req);
     res.setHeader('Set-Cookie', issued.cookie);
     return sendJson(res, 200, { ok: true, ...(await buildSessionPayload(issued.csrf, issued.expiresAt)) });
@@ -877,7 +1076,7 @@ async function handleApi(req, res, url) {
     if (blockedMs > 0) {
       throw httpError(429, `Too many failed attempts. Try again in ${Math.ceil(blockedMs / 1000)} seconds.`);
     }
-    if (!username || !password || !auth.checkCredentials(username, password)) {
+    if (!username || !password || !(await auth.checkCredentials(username, password))) {
       auth.recordLoginFailure(ip);
       await sleep(400);
       throw httpError(401, 'Invalid username or password');
@@ -979,15 +1178,21 @@ async function handleApi(req, res, url) {
       const assetUrl = new URL(`/addons/${addonAssetMatch[1]}/${addonAssetMatch[2]}`, target.baseUrl);
       const mod = assetUrl.protocol === 'https:' ? require('https') : require('http');
       await new Promise((resolve, reject) => {
+        const expectedMime = addonAssetMatch[2].endsWith('.css') ? 'text/css' : 'text/javascript';
         const r = mod.get(assetUrl, { timeout: 8000 }, (pr) => {
-          const out = { 'Cache-Control': 'no-cache' };
-          if (pr.headers['content-type']) out['Content-Type'] = pr.headers['content-type'];
+          const out = { 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
+          const ct = String(pr.headers['content-type'] || '');
+          out['Content-Type'] = ct.includes('css') || ct.includes('javascript') ? ct : `${expectedMime}; charset=utf-8`;
           if (pr.headers['content-length']) out['Content-Length'] = pr.headers['content-length'];
           res.writeHead(pr.statusCode || 404, out);
           pr.pipe(res);
           pr.on('end', resolve);
           pr.on('error', reject);
         });
+        const onClose = () => { if (!res.writableEnded) { try { r.destroy(); } catch {} } };
+        res.on('close', onClose);
+        r.on('close', () => res.off('close', onClose));
+        r.on('timeout', () => { r.destroy(new Error('Addon asset timed out')); });
         r.on('error', reject);
       });
       return;
@@ -996,7 +1201,8 @@ async function handleApi(req, res, url) {
     // Forward /api/fleet/:pairId/api/... -> remote /api/...
     if (sub.startsWith('/api/')) {
       if (target.isCurrent) {
-        // Rewrite URL internally and let standard local handlers serve it.
+        // Prevent infinite recursion through /api/fleet/<local>/api/fleet/<local>/...
+        if (sub.startsWith('/api/fleet/')) throw httpError(400, 'Nested fleet proxy requests are not allowed');
         const rewritten = new URL(`${sub}${url.search}`, 'http://localhost');
         return handleApi(req, res, rewritten);
       }
@@ -1021,9 +1227,11 @@ async function handleApi(req, res, url) {
 
   if (pathname === '/api/server/start' && method === 'POST') {
     requireNoJob();
+    await sleepProxy.stop();
     await lock.run(async () => {
       await pm.start();
     });
+    emptySinceAt = null;
     return sendJson(res, 200, { status: pm.getStatus() });
   }
 
@@ -1032,13 +1240,15 @@ async function handleApi(req, res, url) {
     await lock.run(async () => {
       await pm.stop();
     });
-    if (AUTO_STOP_SIBLING) {
+    emptySinceAt = null;
+    await syncSleepProxy();
+    if (AUTO_STOP_SIBLING && !sleepSettings.enabled) {
       pm.activity('Sibling MC server stopped — shutting down container to free RAM…', 'info');
       setTimeout(async () => {
         try {
-          if (pm.isAlive()) return;
-          const self = await require('./lib/docker').getSelfContainer();
-          if (self && self.Id) await require('./lib/docker').stopContainer(self.Id, 10);
+          if (shuttingDown || activeJobId || pm.isAlive()) return;
+          const self = await docker.getSelfContainer();
+          if (self && self.Id) await docker.stopContainer(self.Id, 10);
         } catch { /* ignore */ }
       }, 3000).unref?.();
     }
@@ -1076,11 +1286,13 @@ async function handleApi(req, res, url) {
 
   if (pathname === '/api/players/edit' && method === 'POST') {
     requireNoJob();
-    if (pm.isAlive()) {
-      throw httpError(409, 'Stop the Minecraft server before editing playerdata files offline.');
-    }
     const body = await readJsonBody(req);
-    const result = await lock.run(() => players.editPlayer(SERVER_DIR, DATA_DIR, body.uuid, body.edits));
+    const result = await lock.run(() => {
+      if (pm.isAlive()) {
+        throw httpError(409, 'Stop the Minecraft server before editing playerdata files offline.');
+      }
+      return players.editPlayer(SERVER_DIR, DATA_DIR, body.uuid, body.edits);
+    });
     pm.activity(`Updated offline playerdata for ${result.uuid} (backup saved).`, 'info');
     const meta = await getInstallInfoSafe();
     const detail = await players.getPlayerDetail(SERVER_DIR, result.uuid, {
@@ -1140,18 +1352,34 @@ async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/metrics' && method === 'GET') {
-    return sendJson(res, 200, metrics.getSummary());
+    const range = url.searchParams.get('range') || '1h';
+    const sys = await getSystemInfo(SERVER_DIR, pm.getStatus().pid).catch(() => null);
+    const memLimitBytes = (sys && sys.memory && (sys.memory.limitBytes || sys.memory.totalBytes)) || 0;
+    return sendJson(res, 200, metrics.getSummary(range, memLimitBytes));
   }
 
   if (pathname === '/api/network/info' && method === 'GET') {
     const props = await properties.readSettings(SERVER_DIR).catch(() => ({ properties: {} }));
     const serverPort = Number(props.properties['server-port']) || 25565;
+    const serverIp = String(props.properties['server-ip'] || '').trim() || '0.0.0.0';
     const hostHeader = String(req.headers.host || 'localhost').split(':')[0];
     const gameHostPort = parseInt(process.env.MINECRAFT_HOST_PORT || '', 10) || serverPort;
+    let internalIp = null;
+    try {
+      const self = await docker.getSelfContainer();
+      const nets = (self && self.NetworkSettings && self.NetworkSettings.Networks) || {};
+      const internalNetName = process.env.PANEL_INTERNAL_NETWORK || 'mcpanel-playit-net';
+      internalIp = (nets[internalNetName] && nets[internalNetName].IPAddress)
+        || (Object.values(nets).find((n) => n && n.IPAddress) || {}).IPAddress
+        || null;
+    } catch { /* docker socket optional */ }
     return sendJson(res, 200, {
       serverPort,
+      serverIp,
+      bindAddress: `${serverIp}:${serverPort}`,
       hostPort: gameHostPort,
       panelPort: PORT,
+      internalIp,
       address: `${hostHeader}:${gameHostPort}`,
       playitInstalled: addons.has('playit'),
     });
@@ -1165,23 +1393,48 @@ async function handleApi(req, res, url) {
     throw httpError(404, 'The Playit.gg addon is not installed in this panel build. Expose port 25565 directly or install the playit addon build.');
   }
 
-  // ----- Backups -----
+  // ----- Backups (restic deduplicated engine + legacy migration) -----
   if (pathname === '/api/backups' && method === 'GET') {
     const settings = await storage.readPanelSettings(DATA_DIR);
-    const list = await backups.listBackups(DATA_DIR);
-    const totalBytes = list.reduce((sum, b) => sum + b.sizeBytes, 0);
+    const [list, snapList, resticStats] = await Promise.all([
+      backups.listBackups(DATA_DIR),
+      snapshots.listSnapshots(DATA_DIR),
+      activeJobId ? Promise.resolve({ initialized: false, rawBytes: 0, busy: true }) : restic.getRepoStats(DATA_DIR),
+    ]);
+    const legacyBackups = list.filter((b) => b.engine === 'legacy' && !b.composite).length;
+    const legacySnaps = snapList.filter((s) => s.engine === 'legacy').length;
+    const totalBytes = resticStats.initialized
+      ? resticStats.rawBytes + list.filter((b) => b.engine === 'legacy').reduce((sum, b) => sum + b.sizeBytes, 0)
+      : list.reduce((sum, b) => sum + b.sizeBytes, 0);
     return sendJson(res, 200, {
       backups: list,
       totalBytes,
+      restic: resticStats,
+      legacyCount: legacyBackups + legacySnaps,
       quotaBytes: settings.storage.backupQuotaBytes,
       maxBackups: settings.storage.maxBackups,
       schedule: {
         enabled: settings.storage.autoBackupEnabled,
         intervalHours: settings.storage.autoBackupIntervalHours,
         kind: settings.storage.autoBackupKind,
+        skipIfIdle: Boolean(settings.storage.autoBackupSkipIfIdle),
         nextRunAt: nextAutoBackupAt,
       },
     });
+  }
+
+  if (pathname === '/api/backups/migrate-restic' && method === 'POST') {
+    requireNoJob();
+    const job = startJob('backup-migrate', 'Migrate legacy backups to restic', async (log) => {
+      const migratedSnaps = await snapshots.migrateLegacySnapshots(DATA_DIR, { log });
+      const migratedBackups = await backups.migrateLegacyBackups(DATA_DIR, { log });
+      const stats = await restic.getRepoStats(DATA_DIR, { force: true });
+      const total = migratedSnaps.length + migratedBackups.length;
+      log(`Migrated ${total} legacy archive${total === 1 ? '' : 's'} into restic.`, 'success');
+      pm.activity(`Migrated ${total} legacy backup/snapshot archive${total === 1 ? '' : 's'} to restic.`, 'success');
+      return { migratedSnapshots: migratedSnaps.length, migratedBackups: migratedBackups.length, restic: stats };
+    });
+    return sendJson(res, 202, { jobId: job.id, job: publicJob(job) });
   }
 
   if (pathname === '/api/backups' && method === 'POST') {
@@ -1216,6 +1469,19 @@ async function handleApi(req, res, url) {
     }
     if (action === 'download' && method === 'GET') {
       const meta = await backups.getBackup(DATA_DIR, backupId);
+      if (meta.engine === 'restic') {
+        let resticTargetId = meta.fullResticId || meta.resticId;
+        let suffix = '';
+        if (!resticTargetId && meta.composite && meta.worldBackupId) {
+          const wMeta = await backups.getBackup(DATA_DIR, meta.worldBackupId);
+          resticTargetId = wMeta.resticId;
+          suffix = '-world';
+        }
+        if (resticTargetId) {
+          await restic.streamDumpZip(DATA_DIR, resticTargetId, res, `${meta.id}${suffix}.zip`);
+          return;
+        }
+      }
       const targetId = meta.composite && meta.worldBackupId ? meta.worldBackupId : meta.id;
       const file = backups.backupPaths(DATA_DIR, targetId).archive;
       const stat = await fsp.stat(file);
@@ -1235,6 +1501,87 @@ async function handleApi(req, res, url) {
       });
       stream.pipe(res);
       return;
+    }
+  }
+
+  // ----- Snapshot / Backup File Browser (restic ls, single-file download, selective restore w/ undo) -----
+  const browseMatch = pathname.match(/^\/api\/(snapshots|backups)\/((?:snap|backup)-[A-Za-z0-9_-]{6,80})\/(files|file-download|file-restore)$/);
+  if (browseMatch) {
+    const kind = browseMatch[1];
+    const recId = browseMatch[2];
+    const op = browseMatch[3];
+    const meta = kind === 'snapshots'
+      ? await snapshots.getSnapshot(DATA_DIR, recId)
+      : await backups.getBackup(DATA_DIR, recId);
+    if (meta.engine !== 'restic') throw httpError(400, 'File browser requires a restic snapshot (migrate legacy archive first)');
+    let resticTargetId = meta.fullResticId || meta.resticId;
+    if (!resticTargetId && meta.composite && meta.worldBackupId) {
+      const wMeta = await backups.getBackup(DATA_DIR, meta.worldBackupId);
+      resticTargetId = wMeta.resticId;
+    }
+    if (!resticTargetId) throw httpError(404, 'Restic snapshot reference missing');
+
+    if (op === 'files' && method === 'GET') {
+      const dirPath = url.searchParams.get('path') || '';
+      const listing = await restic.listSnapshotFiles(DATA_DIR, resticTargetId, dirPath);
+      return sendJson(res, 200, { id: meta.id, ...listing });
+    }
+    if (op === 'file-download' && method === 'GET') {
+      const filePath = url.searchParams.get('path') || '';
+      await restic.streamDumpFile(DATA_DIR, resticTargetId, filePath, res);
+      return;
+    }
+    if (op === 'file-restore' && method === 'POST') {
+      requireNoJob();
+      const body = await readJsonBody(req);
+      const rel = restic.normalizeSnapshotRelPath(String(body.path || ''));
+      if (!rel) throw httpError(400, 'File path is required');
+      const cls = filesLib.classifyFile(path.basename(rel));
+      if (!cls || !cls.editable) {
+        throw httpError(403, 'Only whitelisted editable config/text files can be restored individually. Use full backup/snapshot restore for jars or binaries.');
+      }
+      return lock.run(async () => {
+        if (pm.isAlive()) {
+          throw httpError(409, 'Stop the Minecraft server before restoring files.');
+        }
+        // Canonical realpath containment inside SERVER_DIR (including ancestor symlink check)
+        const { full } = await filesLib.resolveSafePath(SERVER_DIR, rel);
+        // Save undo backup copy of existing file before replacing
+        let hadExisting = false;
+        try {
+          const st = await fsp.lstat(full);
+          if (st.isSymbolicLink() || st.isDirectory()) {
+            throw httpError(400, 'Cannot overwrite a directory or symbolic link');
+          }
+          if (st.isFile()) {
+            hadExisting = true;
+            const bakDir = path.join(DATA_DIR, 'file-backups');
+            await ensureDir(bakDir);
+            const hash = crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12);
+            await fsp.copyFile(full, path.join(bakDir, `${hash}-${path.basename(full)}.bak`)).catch(() => {});
+          }
+        } catch (err) {
+          if (err && err.code !== 'ENOENT') throw err;
+        }
+        const tmpDest = path.join(DATA_DIR, 'tmp', `sfr-${crypto.randomBytes(5).toString('hex')}`);
+        try {
+          const info = await restic.extractSingleFile(DATA_DIR, resticTargetId, rel, tmpDest, { maxBytes: 64 * 1024 * 1024 });
+          await fsp.mkdir(path.dirname(full), { recursive: true, mode: 0o755 });
+          try {
+            await fsp.rename(tmpDest, full);
+          } catch (rErr) {
+            if (rErr && rErr.code === 'EXDEV') {
+              await fsp.copyFile(tmpDest, full);
+            } else {
+              throw rErr;
+            }
+          }
+          pm.activity(`Restored file "${rel}" from ${meta.id}.`, 'success');
+          return sendJson(res, 200, { ok: true, path: rel, size: info.size, undoAvailable: hadExisting });
+        } finally {
+          await fsp.rm(tmpDest, { force: true }).catch(() => {});
+        }
+      });
     }
   }
 
@@ -1276,6 +1623,10 @@ async function handleApi(req, res, url) {
     }
     if (action === 'download' && method === 'GET') {
       const meta = await snapshots.getSnapshot(DATA_DIR, snapId);
+      if (meta.engine === 'restic' && meta.resticId) {
+        await restic.streamDumpZip(DATA_DIR, meta.resticId, res, `${meta.id}.zip`);
+        return;
+      }
       const file = snapshots.snapshotPaths(DATA_DIR, snapId).archive;
       const stat = await fsp.stat(file);
       res.writeHead(200, {
@@ -1297,28 +1648,32 @@ async function handleApi(req, res, url) {
     const settings = await storage.readPanelSettings(DATA_DIR);
     const lim = settings.storage;
     const maxUpload = lim.maxUploadBytes > 0 ? lim.maxUploadBytes : 512 * 1024 * 1024;
+    const hasContentLength = req.headers['content-length'] !== undefined;
     const declared = Number(req.headers['content-length'] || 0);
-    if (Number.isFinite(declared) && declared > maxUpload) {
+    if (hasContentLength && Number.isFinite(declared) && declared > maxUpload) {
       throw httpError(413, `Archive exceeds the configured upload limit (${Math.round(maxUpload / (1024 * 1024))} MB)`);
     }
-    if (declared === 0) throw httpError(400, 'Archive upload is empty');
-    let remainingMax = 50 * 1024 * 1024 * 1024;
+    if (hasContentLength && declared === 0) throw httpError(400, 'Archive upload is empty');
+    const remainingMax = 50 * 1024 * 1024 * 1024;
     if (lim.maxServerBytes > 0) {
       const usage = await storage.getStorageUsage(SERVER_DIR, DATA_DIR);
       if (usage.totalBytes >= lim.maxServerBytes) {
         pm.activity('Warning: importing while over the configured server disk limit.', 'warn');
       }
-      remainingMax = Math.max(remainingMax, 50 * 1024 * 1024 * 1024);
     }
     const replace = url.searchParams.get('replace') === '1';
     const uploadPath = path.join(DATA_DIR, 'tmp', `import-${crypto.randomBytes(8).toString('hex')}.upload`);
     await ensureDir(path.dirname(uploadPath));
+    if (uploadInFlight) throw httpError(409, 'Another archive upload is already in progress');
+    uploadInFlight = true;
     let uploaded = 0;
     try {
       uploaded = await receiveUpload(req, uploadPath, maxUpload);
     } catch (err) {
       await fsp.rm(uploadPath, { force: true }).catch(() => {});
       throw err;
+    } finally {
+      uploadInFlight = false;
     }
     if (!uploaded) {
       await fsp.rm(uploadPath, { force: true }).catch(() => {});
@@ -1446,6 +1801,13 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, result);
   }
 
+  if (pathname === '/api/servers/create' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const result = await serverRegistry.createServerContainer(body || {});
+    pm.activity(`Provisioned new server container "${result.displayName}" (${result.pairId}).`, 'success');
+    return sendJson(res, 201, result);
+  }
+
   if (pathname === '/api/servers/cleanup' && method === 'POST') {
     const result = await serverRegistry.cleanupOrphans();
     if (result.removed.length) pm.activity(`Cleaned up ${result.removed.length} orphan helper container(s).`, 'info');
@@ -1535,9 +1897,7 @@ async function handleApi(req, res, url) {
     const height = buf.readUInt32BE(20);
     if (width !== 64 || height !== 64) throw httpError(400, `Server icon must be exactly 64×64 PNG (got ${width}×${height})`);
     const target = path.join(SERVER_DIR, 'server-icon.png');
-    const tmp = `${target}.tmp-${Date.now()}`;
-    await fsp.writeFile(tmp, buf);
-    await fsp.rename(tmp, target);
+    await atomicWrite(target, buf, 0o644);
     pm.activity('Updated server-icon.png (64×64). Restart Minecraft to broadcast it in-game.', 'success');
     return sendJson(res, 200, { ok: true, size: buf.length });
   }
@@ -1600,24 +1960,103 @@ async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/files/write' && method === 'PUT') {
+    requireNoJob();
     const body = await readJsonBody(req);
-    const result = await filesLib.writeFile(SERVER_DIR, String(body.path || ''), body.content);
+    const result = await lock.run(() => filesLib.writeFile(SERVER_DIR, String(body.path || ''), body.content));
     pm.activity(`Saved config file: ${result.path}`, 'success');
     return sendJson(res, 200, result);
   }
 
-  // ----- Server Memory / Resource Limits -----
+  if (pathname === '/api/files/undo' && method === 'POST') {
+    requireNoJob();
+    const body = await readJsonBody(req);
+    const result = await lock.run(() => filesLib.undoLastFileEdit(SERVER_DIR, String(body.path || '')));
+    pm.activity(`Undid last change to: ${result.path}`, 'info');
+    return sendJson(res, 200, result);
+  }
+
+  // ----- Wake-on-Connect Sleep Proxy & Activity-Aware Idle Auto-Stop -----
+  if (pathname === '/api/sleep' && method === 'GET') {
+    return sendJson(res, 200, { ...sleepSettings, ...sleepProxy.getStatus() });
+  }
+
+  if (pathname === '/api/sleep' && method === 'PUT') {
+    const body = await readJsonBody(req);
+    if (typeof body.enabled === 'boolean') sleepSettings.enabled = body.enabled;
+    if (body.idleStopMinutes !== undefined) {
+      const m = Math.floor(Number(body.idleStopMinutes));
+      if (!Number.isFinite(m) || m < 0 || m > 1440) throw httpError(400, 'idleStopMinutes must be 0-1440');
+      sleepSettings.idleStopMinutes = m;
+    }
+    if (typeof body.motd === 'string') {
+      const cleaned = body.motd.replace(/\r\n/g, '\n').replace(/\r/g, '\n').slice(0, 240);
+      sleepSettings.motd = cleaned.trim() ? cleaned : DEFAULT_SLEEP_MOTD;
+    }
+    if (typeof body.whitelistOnly === 'boolean') sleepSettings.whitelistOnly = body.whitelistOnly;
+    await writeJson(SLEEP_FILE, sleepSettings, 0o600);
+    await syncSleepProxy();
+    return sendJson(res, 200, { ok: true, ...sleepSettings, ...sleepProxy.getStatus() });
+  }
+
+  // ----- Scheduled Tasks & Restarts -----
+  if (pathname === '/api/schedules' && method === 'GET') {
+    return sendJson(res, 200, { tasks: scheduler.list() });
+  }
+  if (pathname === '/api/schedules' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const task = await scheduler.create(body);
+    return sendJson(res, 201, { ok: true, task, tasks: scheduler.list() });
+  }
+  const schedRunMatch = pathname.match(/^\/api\/schedules\/([a-f0-9]{12})\/run$/);
+  if (schedRunMatch && method === 'POST') {
+    const result = await scheduler.runNow(schedRunMatch[1]);
+    return sendJson(res, 200, { ...result, tasks: scheduler.list() });
+  }
+  const schedIdMatch = pathname.match(/^\/api\/schedules\/([a-f0-9]{12})$/);
+  if (schedIdMatch && method === 'PUT') {
+    const body = await readJsonBody(req);
+    const task = await scheduler.update(schedIdMatch[1], body);
+    return sendJson(res, 200, { ok: true, task, tasks: scheduler.list() });
+  }
+  if (schedIdMatch && method === 'DELETE') {
+    const result = await scheduler.remove(schedIdMatch[1]);
+    return sendJson(res, 200, { ...result, tasks: scheduler.list() });
+  }
+
+  // ----- Backup Restore Preview (safe summary of what will be replaced) -----
+  const backupPreviewMatch = pathname.match(/^\/api\/backups\/([A-Za-z0-9_.-]{1,120})\/preview$/);
+  if (backupPreviewMatch && method === 'GET') {
+    const found = await backups.getBackup(DATA_DIR, backupPreviewMatch[1]);
+    const summary = {
+      id: found.id,
+      type: found.type || 'world',
+      composite: Boolean(found.composite),
+      snapshotId: found.snapshotId || null,
+      linkedSnapshotId: found.snapshotId || null,
+      sizeBytes: found.sizeBytes || 0,
+      createdAt: found.createdAt || null,
+      replaces: found.type === 'full'
+        ? ['world/ (overworld, nether, end, playerdata, stats, advancements)', 'Server software, mods & configs (from linked snapshot)']
+        : ['world/ (overworld, nether, end, playerdata, stats, advancements)'],
+      keeps: ['server.properties & panel settings', 'Unrelated backups & snapshots', 'Playit accounts & tunnels'],
+    };
+    return sendJson(res, 200, summary);
+  }
+
+  // ----- Server Memory / CPU Resource Limits -----
   if (pathname === '/api/resources' && method === 'GET') {
     const sys = await getSystemInfo(SERVER_DIR, pm.getStatus().pid);
     const totalHostBytes = require('os').totalmem();
     const freeHostBytes = require('os').freemem();
     let containerMemoryLimit = 0;
+    let containerNanoCpus = 0;
     let canUpdateContainer = false;
     try {
       const self = await docker.getSelfContainer();
       if (self && self.Id) {
         canUpdateContainer = true;
         containerMemoryLimit = Number(self.HostConfig && self.HostConfig.Memory) || 0;
+        containerNanoCpus = Number(self.HostConfig && self.HostConfig.NanoCpus) || 0;
       }
     } catch { /* docker optional */ }
     const memCfg = await readJson(path.join(DATA_DIR, 'memory.json'), {}).catch(() => ({}));
@@ -1626,6 +2065,7 @@ async function handleApi(req, res, url) {
       hostFreeBytes: freeHostBytes,
       usedBytes: sys.memory ? sys.memory.usedBytes || 0 : 0,
       containerLimitBytes: containerMemoryLimit,
+      containerCpuLimit: containerNanoCpus ? Math.round((containerNanoCpus / 1e9) * 100) / 100 : 0,
       configuredJvmMb: Number(memCfg.jvmMaxMb) || null,
       canUpdateContainer,
       cpuCount: sys.cpuCount || 1,
@@ -1635,9 +2075,14 @@ async function handleApi(req, res, url) {
   if (pathname === '/api/resources' && method === 'POST') {
     const body = await readJsonBody(req);
     const totalHostMb = Math.floor(require('os').totalmem() / (1024 * 1024));
+    const maxCpus = require('os').cpus().length || 1;
     const limitMb = body.limitMb === null || body.limitMb === 0 ? 0 : Math.floor(Number(body.limitMb));
     if (limitMb !== 0 && (!Number.isFinite(limitMb) || limitMb < 512 || limitMb > totalHostMb)) {
       throw httpError(400, `Memory limit must be 0 (unlimited) or between 512 MB and ${totalHostMb} MB`);
+    }
+    const cpuCores = body.cpuCores === undefined || body.cpuCores === null || body.cpuCores === '' ? null : Number(body.cpuCores);
+    if (cpuCores !== null && (!Number.isFinite(cpuCores) || (cpuCores !== 0 && (cpuCores < 0.25 || cpuCores > maxCpus)))) {
+      throw httpError(400, `CPU limit must be 0 (unlimited) or between 0.25 and ${maxCpus} cores`);
     }
     const jvmMb = body.jvmMaxMb === null || body.jvmMaxMb === undefined || body.jvmMaxMb === '' ? null : Math.floor(Number(body.jvmMaxMb));
     if (jvmMb !== null && (!Number.isFinite(jvmMb) || jvmMb < 512 || (limitMb > 0 && jvmMb > limitMb))) {
@@ -1646,22 +2091,26 @@ async function handleApi(req, res, url) {
 
     let dockerUpdated = false;
     const self = await docker.getSelfContainer().catch(() => null);
-    if (self && self.Id && limitMb > 0) {
-      await docker.updateContainer(self.Id, { memoryBytes: limitMb * 1024 * 1024 });
-      dockerUpdated = true;
+    if (self && self.Id) {
+      const patch = {};
+      if (limitMb !== null) patch.memoryBytes = limitMb === 0 ? 0 : limitMb * 1024 * 1024;
+      if (cpuCores !== null) patch.nanoCpus = cpuCores === 0 ? 0 : Math.floor(cpuCores * 1e9);
+      if (Object.keys(patch).length) {
+        await docker.updateContainer(self.Id, patch);
+        dockerUpdated = true;
+      }
     }
-    // Persist JVM hint & write user_jvm_args.txt safely when JVM max specified
     const prevMemCfg = await readJson(path.join(DATA_DIR, 'memory.json'), {}).catch(() => ({}));
     const prevJvmMb = prevMemCfg.jvmMaxMb;
-    await writeJson(path.join(DATA_DIR, 'memory.json'), { limitMb, jvmMaxMb: jvmMb, updatedAt: new Date().toISOString() }, 0o600);
+    await writeJson(path.join(DATA_DIR, 'memory.json'), { limitMb, cpuCores, jvmMaxMb: jvmMb, updatedAt: new Date().toISOString() }, 0o600);
     if (jvmMb !== null) {
       const jvmFile = path.join(SERVER_DIR, 'user_jvm_args.txt');
-      await fsp.writeFile(jvmFile, `# Managed by Obsidian Panel\n-Xms${Math.max(512, Math.floor(jvmMb / 2))}M\n-Xmx${jvmMb}M\n`, 'utf8').catch(() => {});
+      await atomicWrite(jvmFile, `# Managed by Obsidian Panel\n-Xms${Math.max(512, Math.floor(jvmMb / 2))}M\n-Xmx${jvmMb}M\n`, 0o644).catch(() => {});
     }
     const jvmChanged = jvmMb !== null && Number(prevJvmMb) !== jvmMb;
     const restartRequired = Boolean(jvmChanged && pm.isAlive());
-    pm.activity(`Updated memory limit to ${limitMb ? `${(limitMb / 1024).toFixed(1)} GB` : 'Unlimited'}${jvmMb ? ` (JVM -Xmx${jvmMb}M)` : ''}.${restartRequired ? ' Restart MC to apply new -Xmx.' : ''}`, restartRequired ? 'warn' : 'success');
-    return sendJson(res, 200, { ok: true, limitMb, jvmMaxMb: jvmMb, dockerUpdated, restartRequired });
+    pm.activity(`Updated limits: RAM ${limitMb ? `${(limitMb / 1024).toFixed(1)} GB` : 'Unlimited'}${cpuCores ? `, CPU ${cpuCores} cores` : ''}${jvmMb ? `, JVM -Xmx${jvmMb}M` : ''}.${restartRequired ? ' Restart MC to apply new -Xmx.' : ''}`, restartRequired ? 'warn' : 'success');
+    return sendJson(res, 200, { ok: true, limitMb, cpuCores, jvmMaxMb: jvmMb, dockerUpdated, restartRequired });
   }
 
   // ----- Console autocomplete metadata -----
@@ -1711,6 +2160,7 @@ async function handleApi(req, res, url) {
     const result = {};
     if (targets.includes('temp')) result.temp = await storage.cleanTemp(DATA_DIR, 0);
     if (targets.includes('logs')) result.logs = await storage.cleanLogs(SERVER_DIR, settings.storage.logRetentionDays);
+    storage.invalidateStorageCache(SERVER_DIR);
     return sendJson(res, 200, { ok: true, ...result, overview: await getStorageOverview() });
   }
 
@@ -2040,6 +2490,9 @@ async function handleApi(req, res, url) {
 }
 
 async function handleEvents(req, res) {
+  if (sseClients.size >= 32) {
+    throw httpError(429, 'Too many active live log streams');
+  }
   const install = await getInstallInfoSafe();
   const job = activeJobId ? jobs.get(activeJobId) : null;
   const snapshot = {
@@ -2106,7 +2559,10 @@ async function handleRequest(req, res) {
     }
     sendText(res, 404, 'Not found');
   } catch (err) {
-    if (res.writableEnded) return;
+    if (res.headersSent || res.writableEnded) {
+      try { res.destroy(); } catch {}
+      return;
+    }
     if (err instanceof HttpError) {
       const payload = { error: err.message };
       if (err.fleetAuthRequired) payload.fleetAuthRequired = true;
@@ -2194,16 +2650,50 @@ async function main() {
   }
 
   // Let optional addons start background tasks after boot.
+  await loadSleepSettings().catch(() => {});
+  await scheduler.init().catch(() => {});
   // Safe startup sweep: clean abandoned staging/tmp dirs older than 1h and cap caches.
   // Asset extraction is strictly lazy on demand (zero idle CPU/RAM!).
   storage.cleanTemp(DATA_DIR, 1).catch(() => {});
   addons.onStart();
+  if (!pm.isAlive() && sleepSettings.enabled) {
+    setTimeout(() => { syncSleepProxy().catch(() => {}); }, 2000).unref?.();
+  }
+  // Activity-aware idle auto-stop watcher (checks every 60s only when configured > 0)
+  const idleTimer = setInterval(async () => {
+    if (shuttingDown || sleepSettings.idleStopMinutes <= 0 || !pm.isAlive() || activeJobId) {
+      emptySinceAt = null;
+      return;
+    }
+    const online = pm.onlinePlayers ? pm.onlinePlayers.size : 0;
+    if (online > 0) {
+      emptySinceAt = null;
+      return;
+    }
+    if (!emptySinceAt) emptySinceAt = Date.now();
+    if (Date.now() - emptySinceAt >= sleepSettings.idleStopMinutes * 60 * 1000) {
+      emptySinceAt = null;
+      try {
+        const stopped = await lock.run(async () => {
+          if (shuttingDown || sleepSettings.idleStopMinutes <= 0 || activeJobId || !pm.isAlive()) return false;
+          if ((pm.onlinePlayers ? pm.onlinePlayers.size : 0) > 0) return false;
+          pm.activity(`No players online for ${sleepSettings.idleStopMinutes}m — putting server to sleep.`, 'info');
+          await pm.stop();
+          return true;
+        });
+        if (stopped) await syncSleepProxy();
+      } catch { /* ignore */ }
+    }
+  }, 60 * 1000);
+  if (idleTimer.unref) idleTimer.unref();
 
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+  await sleepProxy.stop().catch(() => {});
     console.log(`[panel] Received ${signal}, shutting down…`);
     metrics.stop();
+    scheduler.stop();
     await metrics.flush().catch(() => {});
     if (autoBackupTimer) {
       clearInterval(autoBackupTimer);
@@ -2240,6 +2730,7 @@ async function main() {
   });
   process.on('uncaughtException', (err) => {
     console.error('[panel] Uncaught exception:', err);
+    shutdown('uncaughtException').finally(() => process.exit(1));
   });
 }
 

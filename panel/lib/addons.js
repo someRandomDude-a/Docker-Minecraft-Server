@@ -122,6 +122,7 @@ async function loadAddons(addonsDir, context) {
     },
 
     async serveStatic(req, res, pathname) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return false;
       const m = pathname.match(/^\/addons\/([a-z0-9][a-z0-9_-]{0,31})\/([A-Za-z0-9_.-]+)$/);
       if (!m) return false;
       const rec = byId.get(m[1]);
@@ -140,11 +141,14 @@ async function loadAddons(addonsDir, context) {
             : file.endsWith('.svg')
               ? 'image/svg+xml'
               : 'application/json; charset=utf-8';
-        res.writeHead(200, {
+        const headers = {
           'Content-Type': type,
           'Cache-Control': 'no-cache',
           'Content-Length': data.length,
-        });
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (file.endsWith('.svg')) headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+        res.writeHead(200, headers);
         if (req.method === 'HEAD') res.end();
         else res.end(data);
         return true;

@@ -28,6 +28,9 @@ class ProcessManager extends EventEmitter {
     this.intentionalStop = false;
     this.onlinePlayers = new Set();
     this.tps = null;
+    this.tpsProbeTimer = null;
+    this.shouldProbeTps = typeof options.shouldProbeTps === 'function' ? options.shouldProbeTps : () => true;
+    this._suppressTickUntil = 0;
     this.rapidCrashes = 0;
     this.restartTimer = null;
     this.restartScheduledAt = null;
@@ -53,7 +56,24 @@ class ProcessManager extends EventEmitter {
 
   async loadLatestLog() {
     try {
-      const text = await fsp.readFile(path.join(this.serverDir, 'logs', 'latest.log'), 'utf8');
+      const filePath = path.join(this.serverDir, 'logs', 'latest.log');
+      const st = await fsp.stat(filePath);
+      if (!st.isFile() || st.size === 0) return;
+      const maxRead = 256 * 1024;
+      const start = Math.max(0, st.size - maxRead);
+      const len = st.size - start;
+      const buf = Buffer.alloc(len);
+      const fh = await fsp.open(filePath, 'r');
+      try {
+        await fh.read(buf, 0, len, start);
+      } finally {
+        await fh.close().catch(() => {});
+      }
+      let text = buf.toString('utf8');
+      if (start > 0) {
+        const nl = text.indexOf('\n');
+        if (nl >= 0) text = text.slice(nl + 1);
+      }
       const lines = text.split(/\r?\n/).slice(-250).filter((l) => l.length > 0);
       if (!lines.length) return;
       const now = Date.now();
@@ -68,9 +88,74 @@ class ProcessManager extends EventEmitter {
     }
   }
 
+  startTpsProbe() {
+    this.stopTpsProbe();
+    let baselineDone = false;
+    const probe = () => {
+      if (!this.ready || !this.child || !this.child.stdin || !this.child.stdin.writable) return;
+      if (this.state !== 'running') return;
+      // Only query live TPS when players are online or a dashboard viewer is connected (plus 1 baseline after boot).
+      if (baselineDone && !this.shouldProbeTps()) return;
+      baselineDone = true;
+      this._suppressTickUntil = Date.now() + 2500;
+      this._probeGotAvg = false;
+      try { this.child.stdin.write('tick query\n'); } catch { /* ignore */ }
+    };
+    this.tpsInitTimer = setTimeout(probe, 4000);
+    if (this.tpsInitTimer.unref) this.tpsInitTimer.unref();
+    this.tpsProbeTimer = setInterval(probe, 60 * 1000);
+    if (this.tpsProbeTimer.unref) this.tpsProbeTimer.unref();
+  }
+
+  stopTpsProbe() {
+    if (this.tpsInitTimer) {
+      clearTimeout(this.tpsInitTimer);
+      this.tpsInitTimer = null;
+    }
+    if (this.tpsListTimer) {
+      clearTimeout(this.tpsListTimer);
+      this.tpsListTimer = null;
+    }
+    if (this.tpsProbeTimer) {
+      clearInterval(this.tpsProbeTimer);
+      this.tpsProbeTimer = null;
+    }
+    this._suppressTickUntil = 0;
+    this._probeGotAvg = false;
+  }
+
   pushLog(line, source = 'server') {
     const clean = String(line).replace(/\r$/, '').slice(0, MAX_LOG_LINE_LENGTH);
     if (!clean) return;
+    // Quietly capture background `tick query` responses without spamming live console logs
+    if (source === 'server' && this._suppressTickUntil > Date.now()) {
+      const mPfx = clean.match(/^\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\](?:\s*\[[^\]]+\])*:\s+(.*)$/);
+      // Fabric/Vanilla often print `tick query` output without a timestamp prefix;
+      // player chat always has a timestamp prefix, so unprefixed lines cannot be spoofed by chat.
+      const pBody = mPfx ? mPfx[1] : (clean.startsWith('[') ? null : clean.trim());
+      if (pBody) {
+        const isChat = Boolean(mPfx) && /^(?:\[Not Secure\]\s*)?(?:<[^>]+>|\[[^\]]+\]\s)/.test(pBody);
+        if (!isChat) {
+          const avgMatch = pBody.match(/^(?:Average time per tick|Mean tick time):\s*([0-9.]+)\s*ms/i);
+          const p50Match = !this._probeGotAvg ? pBody.match(/^P50:\s*([0-9.]+)\s*ms/i) : null;
+          const msptMatch = avgMatch || p50Match;
+          if (msptMatch) {
+            if (avgMatch) this._probeGotAvg = true;
+            const mspt = Number(msptMatch[1]);
+            if (Number.isFinite(mspt) && mspt >= 0) {
+              const roundedMspt = Math.round(mspt * 10) / 10;
+              const tpsVal = mspt <= 0 ? 20 : Math.min(20, Math.round((1000 / Math.max(mspt, 50)) * 10) / 10);
+              this.tps = { '1m': tpsVal, '5m': tpsVal, '15m': tpsVal, mspt: roundedMspt };
+              this.emitEvent({ type: 'tps', tps: this.tps });
+            }
+            return;
+          }
+          if (/^(?:The game is running normally|Target tick rate:|Percentiles:|P50:|P95:|P99:|Average time per tick|Unknown or incomplete command|tick query|Server is frozen)/i.test(pBody)) {
+            return;
+          }
+        }
+      }
+    }
     const entry = { id: ++this.logSeq, t: Date.now(), line: clean, source };
     this.logs.push(entry);
     if (this.logs.length > MAX_LOG_LINES) this.logs.splice(0, this.logs.length - MAX_LOG_LINES);
@@ -79,13 +164,31 @@ class ProcessManager extends EventEmitter {
   }
 
   parseLine(line) {
-    const join = line.match(/\]: ([A-Za-z0-9_]{1,16}) joined the game$/);
+    // Strip standard MC log prefix (supports Forge/NeoForge multi-bracket tags & ms timestamps)
+    const mBody = line.match(/^\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\](?:\s*\[[^\]]+\])*:\s+(.*)$/);
+    if (!mBody) {
+      // Allow unprefixed `tick query` output from Fabric/Vanilla (player chat is always prefixed)
+      const rawMspt = !line.startsWith('[') && line.trim().match(/^Average time per tick:\s*([0-9.]+)\s*ms\s*\(Target:/i);
+      if (rawMspt) {
+        const mspt = Number(rawMspt[1]);
+        if (Number.isFinite(mspt) && mspt >= 0) {
+          const tpsVal = mspt <= 0 ? 20 : Math.min(20, Math.round((1000 / Math.max(mspt, 50)) * 10) / 10);
+          this.tps = { '1m': tpsVal, '5m': tpsVal, '15m': tpsVal, mspt: Math.round(mspt * 10) / 10 };
+          this.emitEvent({ type: 'tps', tps: this.tps });
+        }
+      }
+      return;
+    }
+    const body = mBody[1];
+    if (/^(?:\[Not Secure\]\s*)?(?:<[^>]+>|\[[^\]]+\]\s)/.test(body)) return;
+
+    const join = body.match(/^([A-Za-z0-9_]{1,16}) joined the game$/);
     if (join) this.setPlayer(join[1], true);
 
-    const left = line.match(/\]: ([A-Za-z0-9_]{1,16}) left the game$/);
+    const left = body.match(/^([A-Za-z0-9_]{1,16}) left the game$/);
     if (left) this.setPlayer(left[1], false);
 
-    const list = line.match(/(?:There are \d+ (?:of a max(?:imum)? of \d+ )?players online|players online):?\s*(.*)$/i);
+    const list = body.match(/^There are \d+ (?:of a max(?:imum)? of \d+ )?players online:\s*(.*)$/i);
     if (list) {
       const names = list[1]
         .split(',')
@@ -96,36 +199,51 @@ class ProcessManager extends EventEmitter {
       if (changed) this.emitPlayers();
     }
 
-    if (/Done \([^)]*\)! For help/.test(line) && this.child) {
+    if (/^Done \([^)]*\)! For help/.test(body) && this.child) {
       this.ready = true;
       if (this.state === 'starting') {
         this.state = 'running';
         this.emitEvent({ type: 'status', status: this.getStatus() });
         this.activity('Minecraft server is ready.', 'success');
-        // Sync online players after startup (handles panel restarts while players were online).
-        setTimeout(() => {
+        // Sync online players & start quiet TPS/MSPT probe (works on Vanilla, Fabric, Forge, Paper).
+        this.tpsListTimer = setTimeout(() => {
+          this.tpsListTimer = null;
           if (this.child && this.child.stdin.writable) {
-            try {
-              this.child.stdin.write('list\n');
-            } catch {
-              /* ignore */
-            }
+            try { this.child.stdin.write('list\n'); } catch { /* ignore */ }
           }
-        }, 1000).unref();
+        }, 1000);
+        if (this.tpsListTimer.unref) this.tpsListTimer.unref();
+        this.startTpsProbe();
       }
     }
 
-    if (/Stopping the server/.test(line) && this.child) {
+    if (/^Stopping the server$/.test(body) && this.child) {
+      this.stopTpsProbe();
       if (this.state !== 'stopping') {
         this.state = 'stopping';
         this.emitEvent({ type: 'status', status: this.getStatus() });
       }
     }
 
-    const tps = line.match(/TPS from last 1m, 5m, 15m: ([0-9.]+), ([0-9.]+), ([0-9.]+)/);
+    const tps = body.match(/^TPS from last 1m, 5m, 15m: ([0-9.]+), ([0-9.]+), ([0-9.]+)/);
     if (tps) {
       this.tps = { '1m': Number(tps[1]), '5m': Number(tps[2]), '15m': Number(tps[3]) };
       this.emitEvent({ type: 'tps', tps: this.tps });
+    }
+    const msptMatch = body.match(/^(?:Average time per tick|Mean tick time):\s*([0-9.]+)\s*ms/i);
+    if (msptMatch && mBody) {
+      const mspt = Number(msptMatch[1]);
+      if (Number.isFinite(mspt) && mspt >= 0) {
+        const tpsVal = mspt <= 0 ? 20 : Math.min(20, Math.round((1000 / Math.max(mspt, 50)) * 10) / 10);
+        this.tps = { '1m': tpsVal, '5m': tpsVal, '15m': tpsVal, mspt: Math.round(mspt * 10) / 10 };
+        this.emitEvent({ type: 'tps', tps: this.tps });
+      }
+    }
+    // Instant whitelist sync when toggled via console or in-game
+    if (/^(?:Whitelist is now turned on|Turned on the whitelist)\b/i.test(body)) {
+      this.emitEvent({ type: 'whitelist', enabled: true });
+    } else if (/^(?:Whitelist is now turned off|Turned off the whitelist)\b/i.test(body)) {
+      this.emitEvent({ type: 'whitelist', enabled: false });
     }
   }
 
@@ -155,7 +273,7 @@ class ProcessManager extends EventEmitter {
   }
 
   isAlive() {
-    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null);
   }
 
   getStatus() {
@@ -209,10 +327,14 @@ class ProcessManager extends EventEmitter {
     this.lineBuffers = { out: '', err: '' };
 
     let child;
+    const safeEnv = {};
+    for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'JAVA_HOME', 'JAVA_FLAGS', 'SERVER_DIR', 'USER']) {
+      if (process.env[k] !== undefined) safeEnv[k] = process.env[k];
+    }
     try {
       child = spawn(this.startScript, [], {
         cwd: this.serverDir,
-        env: { ...process.env },
+        env: safeEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
@@ -227,11 +349,18 @@ class ProcessManager extends EventEmitter {
     this.emitPlayers();
     this.activity('Starting Minecraft server…', 'info');
 
+    const { StringDecoder } = require('string_decoder');
+    const decoders = { out: new StringDecoder('utf8'), err: new StringDecoder('utf8') };
     const handleData = (which) => (chunk) => {
       if (!isCurrent()) return;
-      const text = this.lineBuffers[which] + chunk.toString('utf8');
+      const text = this.lineBuffers[which] + decoders[which].write(chunk);
       const lines = text.split(/\r?\n/);
-      this.lineBuffers[which] = lines.pop() || '';
+      let rem = lines.pop() || '';
+      if (rem.length > MAX_LOG_LINE_LENGTH) {
+        this.pushLog(rem, which === 'err' ? 'stderr' : 'server');
+        rem = '';
+      }
+      this.lineBuffers[which] = rem;
       for (const line of lines) {
         if (line.trim()) this.pushLog(line, which === 'err' ? 'stderr' : 'server');
       }
@@ -251,11 +380,12 @@ class ProcessManager extends EventEmitter {
       this.finishExit(child, null, null);
     });
 
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       if (!isCurrent() || errored) return;
       for (const which of ['out', 'err']) {
-        if (this.lineBuffers[which] && this.lineBuffers[which].trim()) {
-          this.pushLog(this.lineBuffers[which], which === 'err' ? 'stderr' : 'server');
+        const tail = this.lineBuffers[which] + decoders[which].end();
+        if (tail && tail.trim()) {
+          this.pushLog(tail, which === 'err' ? 'stderr' : 'server');
         }
         this.lineBuffers[which] = '';
       }
@@ -265,6 +395,7 @@ class ProcessManager extends EventEmitter {
 
   finishExit(child, code, signal) {
     if (this.child !== child) return;
+    this.stopTpsProbe();
     this.child = null;
     this.exitCode = code;
     this.ready = false;
@@ -350,7 +481,7 @@ class ProcessManager extends EventEmitter {
 
     this.stopPromise = (async () => {
       const exited = () => new Promise((resolve) => {
-        if (child.exitCode !== null || this.child !== child) return resolve(true);
+        if (child.exitCode !== null || child.signalCode !== null || this.child !== child) return resolve(true);
         const onExit = () => {
           clearTimeout(timer);
           resolve(true);
@@ -370,7 +501,7 @@ class ProcessManager extends EventEmitter {
       while (Date.now() < deadline) {
         if (await exited()) break;
       }
-      if (this.child === child && child.exitCode === null) {
+      if (this.child === child && child.exitCode === null && child.signalCode === null) {
         try {
           child.kill('SIGTERM');
         } catch {
@@ -381,7 +512,7 @@ class ProcessManager extends EventEmitter {
           if (await exited()) break;
         }
       }
-      if (this.child === child && child.exitCode === null) {
+      if (this.child === child && child.exitCode === null && child.signalCode === null) {
         try {
           child.kill('SIGKILL');
         } catch {

@@ -30,12 +30,18 @@ const TAG = {
 };
 
 const MAX_DEPTH = 512;
-const MAX_COLLECTION = 4_000_000;
+const MAX_COLLECTION = 1_000_000;
+const MAX_NODES = 250_000;
 
 class NbtReader {
   constructor(buffer) {
     this.buf = buffer;
     this.off = 0;
+    this.nodes = 0;
+  }
+
+  bumpNodes() {
+    if (++this.nodes > MAX_NODES) throw new Error('NBT document exceeds maximum node limit');
   }
 
   need(n) {
@@ -134,10 +140,14 @@ class NbtReader {
       case TAG.LIST: {
         const elemType = this.u8();
         const len = this.i32();
+        if (elemType > 12) throw new Error('Invalid NBT list element type');
         if (len < 0 || len > MAX_COLLECTION) throw new Error('Invalid NBT list length');
         if (elemType === TAG.END && len > 0) throw new Error('Invalid NBT list element type');
         const value = [];
-        for (let i = 0; i < len; i++) value.push(this.payload(elemType, depth + 1));
+        for (let i = 0; i < len; i++) {
+          this.bumpNodes();
+          value.push(this.payload(elemType, depth + 1));
+        }
         return { elemType, items: value };
       }
       case TAG.COMPOUND: {
@@ -146,6 +156,7 @@ class NbtReader {
           const childType = this.u8();
           if (childType === TAG.END) break;
           if (childType < 1 || childType > 12) throw new Error('Unknown NBT tag type');
+          this.bumpNodes();
           const name = this.str();
           value.set(name, { type: childType, value: this.payload(childType, depth + 1) });
         }
@@ -154,6 +165,7 @@ class NbtReader {
       case TAG.INT_ARRAY: {
         const len = this.i32();
         if (len < 0 || len > MAX_COLLECTION) throw new Error('Invalid NBT int array length');
+        this.need(len * 4);
         const out = new Array(len);
         for (let i = 0; i < len; i++) out[i] = this.i32();
         return out;
@@ -161,6 +173,7 @@ class NbtReader {
       case TAG.LONG_ARRAY: {
         const len = this.i32();
         if (len < 0 || len > MAX_COLLECTION) throw new Error('Invalid NBT long array length');
+        this.need(len * 8);
         const out = new Array(len);
         for (let i = 0; i < len; i++) out[i] = this.i64();
         return out;
@@ -299,15 +312,31 @@ function isGzip(buffer) {
   return buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
 }
 
+const MAX_NBT_UNZIP_BYTES = 32 * 1024 * 1024;
+
 function readNbtBuffer(buffer, { gzip } = {}) {
-  const raw = gzip === true || (gzip === undefined && isGzip(buffer)) ? zlib.gunzipSync(buffer) : buffer;
+  const raw = gzip === true || (gzip === undefined && isGzip(buffer))
+    ? zlib.gunzipSync(buffer, { maxOutputLength: MAX_NBT_UNZIP_BYTES })
+    : buffer;
   return parseNbt(raw);
 }
 
 async function readNbtFile(file) {
+  let st;
+  try {
+    st = await fsp.stat(file);
+  } catch (err) {
+    throw httpError(422, `Could not read NBT file: ${err.message}`);
+  }
+  if (!st.isFile() || st.size > MAX_NBT_UNZIP_BYTES) {
+    throw httpError(422, 'NBT file is missing or exceeds maximum allowed size');
+  }
   const buffer = await fsp.readFile(file);
   try {
-    return readNbtBuffer(buffer);
+    const raw = isGzip(buffer)
+      ? await new Promise((resolve, reject) => zlib.gunzip(buffer, { maxOutputLength: MAX_NBT_UNZIP_BYTES }, (e, b) => (e ? reject(e) : resolve(b))))
+      : buffer;
+    return parseNbt(raw);
   } catch (err) {
     throw httpError(422, `Could not read NBT file: ${err.message}`);
   }
@@ -315,7 +344,9 @@ async function readNbtFile(file) {
 
 async function writeNbtFile(file, root, { gzip = true, mode = 0o644 } = {}) {
   const raw = writeNbt(root);
-  const data = gzip ? zlib.gzipSync(raw, { level: 6 }) : raw;
+  const data = gzip
+    ? await new Promise((resolve, reject) => zlib.gzip(raw, { level: 6 }, (e, b) => (e ? reject(e) : resolve(b))))
+    : raw;
   await atomicWrite(file, data, mode);
   return data.length;
 }
@@ -398,8 +429,11 @@ function toPlain(tag) {
     case TAG.LIST:
       return listItems(tag).map((item) => toPlain({ type: tag.value.elemType, value: item }));
     case TAG.COMPOUND: {
-      const out = {};
-      for (const [key, child] of value) out[key] = toPlain(child);
+      const out = Object.create(null);
+      for (const [key, child] of value) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        out[key] = toPlain(child);
+      }
       return out;
     }
     case TAG.INT_ARRAY:

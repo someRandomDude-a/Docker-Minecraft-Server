@@ -51,7 +51,7 @@ async function atomicWrite(file, data, mode = 0o600) {
   try {
     await fsp.rename(tmp, file);
   } catch (err) {
-    await fsp.rm(tmp, { force: true });
+    await fsp.rm(tmp, { force: true }).catch(() => {});
     throw err;
   }
 }
@@ -61,10 +61,10 @@ async function writeJson(file, value, mode = 0o600) {
 }
 
 function safeEqual(a, b) {
-  const ba = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  if (ba.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ba, bb);
+  // Hash both sides with SHA-256 to eliminate length timing leaks on variable-length secrets.
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 /** Returns a safe basename or throws. Never allows path separators / traversal. */
@@ -83,6 +83,9 @@ function safeFilename(name, allowed = /^[A-Za-z0-9._+()\[\] ~,@#&'!-]+$/) {
 
 function safeId(value, label = 'id', max = 80) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9._+~-]{1,160}$/.test(value) || value.length > max) {
+    throw httpError(400, `Invalid ${label}`);
+  }
+  if (value === '.' || value === '..' || value.includes('..') || value.startsWith('-')) {
     throw httpError(400, `Invalid ${label}`);
   }
   return value;

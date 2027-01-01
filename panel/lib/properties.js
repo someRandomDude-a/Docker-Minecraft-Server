@@ -6,14 +6,19 @@ const { atomicWrite, httpError } = require('./util');
 const { validateSettingValue } = require('./settings-schema');
 
 const KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const UNSAFE_PROP_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+const PROP_LINE_RE = /^\s*((?:\\.|[^=:\s\\])+)\s*[=:]\s*(.*)$/;
 
 function unescapeValue(v) {
-  return v
-    .replace(/\\([:=#! ])/g, '$1')
-    .replace(/\\\\/g, '\\')
-    .replace(/\\n/g, '\n')
-    .replace(/\\t/g, '\t')
-    .replace(/\\r/g, '\r');
+  return String(v).replace(/\\(u[0-9a-fA-F]{4}|[\\ntr:=#! ])/g, (_m, seq) => {
+    if (seq.length === 5 && seq[0] === 'u') {
+      return String.fromCharCode(parseInt(seq.slice(1), 16));
+    }
+    if (seq === 'n') return '\n';
+    if (seq === 't') return '\t';
+    if (seq === 'r') return '\r';
+    return seq;
+  });
 }
 
 function escapeValue(v) {
@@ -27,15 +32,16 @@ function escapeValue(v) {
 
 function parseProperties(text) {
   const entries = [];
-  const map = {};
-  for (const line of text.split(/\r?\n/)) {
+  const map = Object.create(null);
+  for (const line of String(text || '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
-    const m = line.match(/^\s*((?:\\.|[^=:\s])+)\s*[=:]\s*(.*)$/);
+    const m = line.match(PROP_LINE_RE);
     if (!m) continue;
     const key = unescapeValue(m[1]);
+    if (UNSAFE_PROP_KEYS.has(key)) continue;
     const value = unescapeValue(m[2]);
-    if (!(key in map)) entries.push(key);
+    if (!Object.prototype.hasOwnProperty.call(map, key)) entries.push(key);
     map[key] = value;
   }
   return { entries, map };
@@ -44,13 +50,13 @@ function parseProperties(text) {
 function updatePropertiesText(text, updates) {
   const remaining = new Map(Object.entries(updates));
   const out = [];
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of String(text || '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) {
       out.push(line);
       continue;
     }
-    const m = line.match(/^\s*((?:\\.|[^=:\s])+)\s*[=:]\s*(.*)$/);
+    const m = line.match(PROP_LINE_RE);
     if (!m) {
       out.push(line);
       continue;
@@ -68,7 +74,7 @@ function updatePropertiesText(text, updates) {
 }
 
 function validatePropertyValue(key, value) {
-  if (typeof key !== 'string' || !KEY_RE.test(key)) throw httpError(400, 'Invalid property key');
+  if (typeof key !== 'string' || !KEY_RE.test(key) || UNSAFE_PROP_KEYS.has(key)) throw httpError(400, 'Invalid property key');
   return validateSettingValue(key, value);
 }
 
@@ -161,10 +167,10 @@ async function writeRawSettings(serverDir, raw) {
     if (line.length > 4096) throw httpError(400, `Line ${i + 1} is too long`);
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
-    const m = line.match(/^\s*((?:\\.|[^=:\s])+)\s*[=:]\s*(.*)$/);
+    const m = line.match(PROP_LINE_RE);
     if (!m) throw httpError(400, `Line ${i + 1} is not a valid key=value entry`);
     const key = unescapeValue(m[1]);
-    if (!KEY_RE.test(key)) throw httpError(400, `Line ${i + 1} has an invalid property key`);
+    if (!KEY_RE.test(key) || UNSAFE_PROP_KEYS.has(key)) throw httpError(400, `Line ${i + 1} has an invalid property key`);
     validatePropertyValue(key, unescapeValue(m[2]));
   }
   const file = path.join(serverDir, 'server.properties');

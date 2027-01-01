@@ -40,7 +40,7 @@ Runs a Minecraft Java server in Docker with a built-in, zero-dependency web mana
    docker compose up -d
    ```
 
-   The published image is `ghcr.io/somerandomdude-a/docker-minecraft-server:latest` (linux/amd64 and linux/arm64). To pin a release, use e.g. `ghcr.io/somerandomdude-a/docker-minecraft-server:2.0.0`.
+   The published image is `ghcr.io/somerandomdude-a/docker-minecraft-server:latest` (linux/amd64 and linux/arm64). To pin a release, use e.g. `ghcr.io/somerandomdude-a/docker-minecraft-server:4.0.0`.
 
 ### Optional Playit.gg addon builds
 
@@ -106,16 +106,17 @@ The panel only talks to the Docker Engine API for paired playit container manage
 | Inspect containers | `GET /containers/{name-or-id}/json` | Resolve this server's own container; inspect the paired playit container | `CONTAINERS=1` | `CONTAINERS=1` |
 | List containers | `GET /containers/json?all=1` | Discover server containers labelled `mcpanel.pair` for the Servers view | `CONTAINERS=1` | `CONTAINERS=1` |
 | Read container logs | `GET /containers/{id}/logs?stdout=1&stderr=1&tail=...` | Show playit agent logs in the panel | `CONTAINERS=1` | `CONTAINERS=1` **and** `ALLOW_LOGS=1` |
-| Create container | `POST /containers/create?name=...` | Create the paired playit agent container | `CONTAINERS=1` **and** `POST=1` | `CONTAINERS=1` **and** `POST=1` |
+| Create / update / rename container | `POST /containers/create?name=...`, `POST /containers/{id}/update`, `POST /containers/{id}/rename` | Create fleet/playit containers, apply live CPU/memory limits, and safe port recreation | `CONTAINERS=1` **and** `POST=1` | `CONTAINERS=1` **and** `POST=1` |
 | Start / stop container | `POST /containers/{id}/start`, `POST /containers/{id}/stop?t=...`, `POST /containers/{id}/restart?t=...` | Start, stop and restart the paired playit container and sibling server containers | `CONTAINERS=1` **and** `POST=1` | `CONTAINERS=1` **and** `POST=1` |
 | Remove container | `DELETE /containers/{id}?force=1` | Remove/recreate the paired playit container | `CONTAINERS=1` **and** `POST=1` | `CONTAINERS=1` **and** `POST=1` |
-| Inspect image | `GET /images/{name}/json` | Check whether the playit agent image exists locally | `IMAGES=1` | `IMAGES=1` |
-| Pull image | `POST /images/create?fromImage=...&tag=...` | Pull the playit agent image when missing or requested | `IMAGES=1` **and** `POST=1` | `IMAGES=1` **and** `POST=1` |
+| Manage internal networks | `GET/POST /networks*` | Create & attach the shared internal Docker network for fleet/playit communication | `NETWORKS=1` **and** `POST=1` | `NETWORKS=1` **and** `POST=1` |
+| Inspect image | `GET /images/{name}/json` | Check whether the playit agent image exists locally | `IMAGES=1` (playit build only) | `IMAGES=1` (playit build only) |
+| Pull image | `POST /images/create?fromImage=...&tag=...` | Pull the playit agent image when missing or requested | `IMAGES=1` **and** `POST=1` (playit build only) | `IMAGES=1` **and** `POST=1` (playit build only) |
 
 Notes:
 
 - `POST=1` is what lets write methods (`POST` and `DELETE`) through in both proxies. `ALLOW_START`, `ALLOW_STOP` and `ALLOW_RESTARTS` in `linuxserver/socket-proxy` are optional early-allow shortcuts; they are not needed when `POST=1` is already enabled for container creation and image pulls. `ALLOW_LOGS=1` **is** required for that proxy because it blocks `/logs` separately.
-- **Deny everything else.** Keep `EXEC`, `NETWORKS`, `VOLUMES`, `BUILD`, `AUTH`, `SECRETS`, `SYSTEM`, `INFO`, `EVENTS`, `SWARM`, `SERVICES`, `TASKS`, `CONFIGS`, `NODES`, `PLUGINS`, `DISTRIBUTION`, `SESSION`, `COMMIT`, `ALLOW_ARCHIVE`, `ALLOW_CHANGES`, `ALLOW_EXPORT`, `ALLOW_PAUSE` and any archive/export/top/extra actions disabled. The panel manages volumes/networks only indirectly through container create/remove (Docker creates the playit state volume automatically when the container is created).
+- **Deny everything else.** Keep `EXEC`, `VOLUMES`, `BUILD`, `AUTH`, `SECRETS`, `SYSTEM`, `INFO`, `EVENTS`, `SWARM`, `SERVICES`, `TASKS`, `CONFIGS`, `NODES`, `PLUGINS`, `DISTRIBUTION`, `SESSION`, `COMMIT`, `ALLOW_ARCHIVE`, `ALLOW_CHANGES`, `ALLOW_EXPORT`, `ALLOW_PAUSE` and any archive/export/top/extra actions disabled. In `docker-compose.no-playit.yml`, `IMAGES=0` is also set because Playit image pulls are not used.
 - **Only the proxy container should mount the socket**, read-only: `/var/run/docker.sock:/var/run/docker.sock:ro`. The panel container must not mount it when using a proxy.
 
 > **Scope note:** section-based proxies such as `tecnativa/docker-socket-proxy` and `linuxserver/socket-proxy` filter by API section and HTTP method, not by container name or label. With `CONTAINERS=1` and `POST=1`, anything that can reach the proxy can manage **any** container the Docker daemon exposes. Keep the proxy on a private/internal network (never publish its port), keep the panel behind strong auth/HTTPS, and use a proxy with per-request/path rules (or a Docker authorization plugin) if you need stricter per-container scoping.

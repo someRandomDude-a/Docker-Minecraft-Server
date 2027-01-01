@@ -50,7 +50,7 @@
           <div id="login-error" class="form-error hidden" role="alert"></div>
           <button id="login-submit" type="submit" class="btn btn-primary btn-lg btn-block"><span>Sign in</span></button>
         </form>
-        <p class="login-foot">Sessions are HTTP-only, signed, and rate-limited.</p>
+        <p class="login-foot">Single-admin login</p>
       </div>
     </div>
   </div>
@@ -65,7 +65,7 @@
           </span>
           <span class="brand-text">Obsidian<span>Panel</span></span>
         </div>
-        <span id="panel-ver-badge" class="ver-pill">v3.2</span>
+        <span id="panel-ver-badge" class="ver-pill hidden"></span>
       </div>
       <div class="sidebar-switcher">
         <div class="switcher-top">
@@ -89,7 +89,7 @@
         <button class="nav-item" data-view="mods" type="button"><span class="nav-icon" data-icon="mods"></span><span>Mods</span></button>
         <button class="nav-item" data-view="files" type="button"><span class="nav-icon" data-icon="edit"></span><span>Files</span></button>
         <button class="nav-item" data-view="version" type="button"><span class="nav-icon" data-icon="version"></span><span>Versions</span></button>
-        <button class="nav-item" data-view="backups" type="button"><span class="nav-icon" data-icon="backups"></span><span>Backups</span></button>
+        <button class="nav-item" data-view="backups" type="button"><span class="nav-icon" data-icon="backups"></span><span>Storage &amp; Backups</span></button>
         <button class="nav-item" data-view="network" type="button"><span class="nav-icon" data-icon="network"></span><span>Network</span></button>
         <button class="nav-item" data-view="settings" type="button"><span class="nav-icon" data-icon="config"></span><span>Settings</span></button>
       </nav>
@@ -102,7 +102,7 @@
     <div class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="mobile-menu-btn" class="icon-btn mobile-only" type="button" aria-label="Open menu">☰</button>
+          <button id="mobile-menu-btn" class="icon-btn mobile-only" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
           <div class="topbar-title">
             <div class="topbar-heading-row">
               <h1 id="view-title">Fleet</h1>
@@ -112,10 +112,11 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <div id="global-uptime" class="uptime-pill hidden" title="Server uptime"><span class="mini-icon" data-icon="clock"></span><span id="global-uptime-text">—</span></div>
           <div id="global-status" class="status-pill state-stopped"><span class="status-dot"></span><span id="global-status-text">Stopped</span></div>
-          <button id="btn-start" class="btn btn-success" type="button"><span class="btn-icon" data-icon="play"></span><span>Start</span></button>
-          <button id="btn-restart" class="btn btn-secondary" type="button"><span class="btn-icon" data-icon="restart"></span><span>Restart</span></button>
-          <button id="btn-stop" class="btn btn-danger-soft" type="button"><span class="btn-icon" data-icon="stop"></span><span>Stop</span></button>
+          <button id="btn-start" class="btn btn-success" type="button" aria-label="Start server" title="Start server"><span class="btn-icon" data-icon="play"></span><span>Start</span></button>
+          <button id="btn-restart" class="btn btn-secondary" type="button" aria-label="Restart server" title="Restart server"><span class="btn-icon" data-icon="restart"></span><span>Restart</span></button>
+          <button id="btn-stop" class="btn btn-danger-soft" type="button" aria-label="Stop server" title="Stop server"><span class="btn-icon" data-icon="stop"></span><span>Stop</span></button>
         </div>
       </header>
 
@@ -129,7 +130,7 @@
             <form id="fleet-auth-form" class="fleet-auth-form" autocomplete="off">
               <label class="field"><span>Username</span><input id="fleet-auth-user" class="input" type="text" value="admin" required></label>
               <label class="field"><span>Password</span><input id="fleet-auth-pass" class="input" type="password" placeholder="Panel password" required></label>
-              <div id="fleet-auth-error" class="form-error hidden"></div>
+              <div id="fleet-auth-error" class="form-error hidden" role="alert"></div>
               <div class="inline-actions fleet-auth-actions">
                 <button id="fleet-auth-submit" class="btn btn-primary" type="submit">Connect</button>
                 <a id="fleet-auth-open" class="btn btn-secondary hidden" target="_blank" rel="noopener noreferrer">Open directly</a>
@@ -150,7 +151,7 @@
             </div>
           </div>
         </div>
-        <div id="job-panel" class="job-panel glass hidden">
+        <div id="job-panel" class="job-panel glass hidden" role="status" aria-live="polite">
           <div class="job-head">
             <div class="job-title-wrap">
               <span id="job-spinner" class="spinner"></span>
@@ -170,52 +171,110 @@
 
         <!-- Overview -->
         <section id="view-overview" class="view">
-          <div class="hero glass">
-            <div class="hero-main">
-              <div class="eyebrow"><span id="hero-dot" class="status-dot state-stopped"></span> Current server</div>
-              <div class="hero-state-row">
-                <h2 id="ov-state">Stopped</h2>
-                <span id="ov-loader-badge" class="badge badge-muted">—</span>
+          <div class="ov-top-grid">
+            <div class="card glass ov-mini-card ov-status-card">
+              <div class="ov-mini-head">
+                <div class="ov-mini-head-row">
+                  <div class="ov-status-title-row">
+                    <span id="hero-dot" class="status-dot state-stopped"></span>
+                    <h2 id="ov-state">Stopped</h2>
+                    <span id="ov-loader-badge" class="badge badge-muted">—</span>
+                  </div>
+                  <button id="ov-motd-edit-btn" class="btn btn-secondary btn-sm ov-motd-btn" type="button" title="Open rich MOTD & Server Icon editor">
+                    <span class="mini-icon" data-icon="edit"></span><span>Edit MOTD</span>
+                  </button>
+                </div>
+                <p id="ov-subline" class="ov-mini-sub">The server is offline.</p>
               </div>
-              <p id="ov-subline" class="hero-sub">The server is offline.</p>
-              <div class="hero-meta">
-                <div class="meta-chip is-link" id="ov-chip-address" role="button" tabindex="0" title="Open Network settings"><span class="meta-label">Address</span><span id="ov-address" class="meta-value">—</span></div>
+              <div id="ov-mc-preview" class="ov-mc-preview" role="button" tabindex="0" title="Click to edit MOTD & server list appearance">
+                <button id="ov-mc-icon-btn" class="ov-mc-icon-btn" type="button" title="Change server icon (64×64)" aria-label="Change server icon">
+                  <span id="ov-mc-icon" class="mc-srv-icon ov-mc-icon"></span>
+                  <span class="ov-mc-icon-hint" aria-hidden="true">Icon</span>
+                </button>
+                <div class="mc-srv-body ov-mc-body">
+                  <div class="mc-srv-head ov-mc-head">
+                    <span id="ov-mc-name" class="ov-mc-name">Minecraft Server</span>
+                    <span class="mc-srv-right">
+                      <span id="ov-mc-players" class="mc-srv-players">0/20</span>
+                      <span id="ov-mc-ping" class="ov-mc-ping"></span>
+                    </span>
+                  </div>
+                  <div id="ov-mc-motd" class="ov-mc-motd"></div>
+                </div>
+              </div>
+              <div class="ov-mini-chips">
                 <div class="meta-chip is-link" id="ov-chip-version" role="button" tabindex="0" title="Switch loader or version"><span class="meta-label">Version</span><span id="ov-version" class="meta-value">—</span></div>
-                <div class="meta-chip"><span class="meta-label">Uptime</span><span id="ov-uptime" class="meta-value">—</span></div>
                 <div class="meta-chip is-link" id="ov-chip-tps" role="button" tabindex="0" title="Open Console"><span class="meta-label">TPS</span><span id="ov-tps" class="meta-value">—</span></div>
               </div>
             </div>
-            <div class="hero-orbit" aria-hidden="true">
-              <div class="orbit-ring ring-1"></div>
-              <div class="orbit-ring ring-2"></div>
-              <div class="orbit-core"><span id="hero-core-icon" data-icon="cube"></span></div>
+
+            <div class="card glass ov-mini-card ov-network-card">
+              <div class="ov-mini-head-row">
+                <div class="ov-net-title"><span class="metric-icon" data-icon="network"></span><span>Network</span></div>
+                <button id="ov-chip-address" class="btn btn-ghost btn-sm" type="button" title="Open Network settings">Manage →</button>
+              </div>
+              <div class="ov-net-rows">
+                <div class="ov-net-row">
+                  <span class="meta-label">Address</span>
+                  <span class="ov-net-val-wrap">
+                    <span id="ov-address" class="meta-value mono">—</span>
+                    <button id="ov-copy-address" class="icon-btn ov-copy-btn" type="button" title="Copy join address" aria-label="Copy join address" data-icon="copy"></button>
+                  </span>
+                </div>
+                <div class="ov-net-row">
+                  <span class="meta-label">Bound</span>
+                  <span id="ov-net-bind" class="meta-value mono">—</span>
+                </div>
+                <div class="ov-net-row">
+                  <span class="meta-label">Internal IP</span>
+                  <span class="ov-net-val-wrap">
+                    <span id="ov-net-internal" class="meta-value mono">—</span>
+                    <span id="ov-net-playit-badge" class="badge badge-accent hidden">Playit</span>
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="metrics-grid">
-            <div class="metric glass is-link" id="ov-card-players" role="button" tabindex="0" title="Open Players (click edit icon to change max players)">
+            <div class="metric glass is-link" id="ov-card-players" role="button" tabindex="0" title="Open Players">
               <div class="metric-head"><span class="metric-label">Players online</span><span class="metric-icon" data-icon="players"></span></div>
               <div class="metric-value"><span id="ov-players">0</span><span id="ov-max-players" class="metric-dim">/ 20</span></div>
               <div class="metric-sub" id="ov-players-sub">Empty · click to manage</div>
             </div>
-            <div class="metric glass is-link" id="ov-card-memory" role="button" tabindex="0" title="Click to configure memory limit & JVM RAM">
+            <div class="metric glass is-link" id="ov-card-memory" role="button" tabindex="0" title="Click to edit container RAM & JVM heap limits">
               <div class="metric-head"><span class="metric-label">Memory</span><span class="metric-icon" data-icon="memory"></span></div>
               <div class="metric-value"><span id="ov-mem-used">—</span><span id="ov-mem-total" class="metric-dim">—</span></div>
               <div class="bar"><div id="ov-mem-bar" class="bar-fill bar-emerald" style="width:0%"></div></div>
             </div>
-            <div class="metric glass is-link" id="ov-card-cpu" role="button" tabindex="0" title="Open live Console">
+            <div class="metric glass is-link" id="ov-card-cpu" role="button" tabindex="0" title="Click to edit CPU core limit">
               <div class="metric-head"><span class="metric-label">CPU</span><span class="metric-icon" data-icon="cpu"></span></div>
               <div class="metric-value"><span id="ov-cpu">0%</span><span id="ov-cpu-cores" class="metric-dim"></span></div>
               <div class="bar"><div id="ov-cpu-bar" class="bar-fill bar-violet" style="width:0%"></div></div>
             </div>
-            <div class="metric glass is-link" id="ov-card-disk" role="button" tabindex="0" title="Open Storage & Disk Limit settings">
+            <div class="metric glass is-link" id="ov-card-disk" role="button" tabindex="0" title="Click to edit disk warning limit & backup quota">
               <div class="metric-head"><span class="metric-label">Disk</span><span class="metric-icon" data-icon="disk"></span></div>
               <div class="metric-value"><span id="ov-disk-used">—</span><span id="ov-disk-total" class="metric-dim">—</span></div>
               <div class="bar"><div id="ov-disk-bar" class="bar-fill bar-cyan" style="width:0%"></div></div>
             </div>
           </div>
 
-          <div id="ov-charts" class="charts-grid"></div>
+          <div class="card glass ov-combined-chart-card">
+            <div class="charts-toolbar" style="margin:0 0 10px">
+              <div class="charts-title-group">
+                <span class="charts-title">Performance history</span>
+                <span class="charts-scale-hint">0–100% scale</span>
+              </div>
+              <div class="chart-legend" id="ov-chart-legend" role="group" aria-label="Toggle metric lines"></div>
+              <div class="segmented" id="ov-chart-range" role="group" aria-label="Metrics time range">
+                <button class="seg-btn" type="button" data-metrics-range="15m">15m</button>
+                <button class="seg-btn active" type="button" data-metrics-range="1h">1h</button>
+                <button class="seg-btn" type="button" data-metrics-range="6h">6h</button>
+                <button class="seg-btn" type="button" data-metrics-range="24h">24h</button>
+              </div>
+            </div>
+            <div id="ov-charts" class="combined-chart-wrap"></div>
+          </div>
 
           <div class="two-col">
             <div class="card glass">
@@ -266,6 +325,7 @@
               <div><h3>Servers</h3><p>Start, stop, or manage any Minecraft server on this host</p></div>
               <div class="inline-actions" style="margin-top:0">
                 <span id="servers-count-badge" class="badge badge-muted">Loading</span>
+                <button id="servers-create-btn" class="btn btn-primary btn-sm" type="button"><span class="btn-icon" data-icon="plus"></span><span>New server</span></button>
                 <button id="servers-stop-others" class="btn btn-secondary btn-sm hidden" type="button"><span class="btn-icon" data-icon="stop"></span><span>Stop other servers</span></button>
                 <button id="servers-refresh" class="btn btn-ghost btn-sm" type="button"><span class="btn-icon" data-icon="refresh"></span><span>Refresh</span></button>
               </div>
@@ -278,7 +338,7 @@
             <div id="servers-empty" class="empty-state hidden">
               <span class="empty-icon" data-icon="servers"></span>
               <h3>No server containers found</h3>
-              <p>Start a container with label <code>mcpanel.pair</code> to manage it here.</p>
+              <p>Click <strong>New server</strong> above to create your first Minecraft server.</p>
             </div>
           </div>
         </section>
@@ -289,11 +349,19 @@
             <div class="console-toolbar">
               <div class="console-toolbar-left">
                 <span class="badge badge-live"><span class="pulse-dot"></span> Live</span>
-                <input id="console-filter" class="input input-sm" type="search" placeholder="Filter logs…" spellcheck="false">
+                <div class="console-level-pills" id="console-level-pills" role="group" aria-label="Log level filter">
+                  <button class="lvl-pill lvl-all active" type="button" data-log-level="all"><span class="lvl-dot"></span>All</button>
+                  <button class="lvl-pill lvl-info" type="button" data-log-level="info"><span class="lvl-dot"></span>Info</button>
+                  <button class="lvl-pill lvl-warn" type="button" data-log-level="warn"><span class="lvl-dot"></span>Warn</button>
+                  <button class="lvl-pill lvl-error" type="button" data-log-level="error"><span class="lvl-dot"></span>Error</button>
+                  <button class="lvl-pill lvl-chat" type="button" data-log-level="chat"><span class="lvl-dot"></span>Chat</button>
+                </div>
+                <input id="console-filter" class="input input-sm" type="search" placeholder="Filter logs…" aria-label="Filter console logs" spellcheck="false">
               </div>
               <div class="console-toolbar-right">
-                <label class="check-inline"><input id="console-autoscroll" type="checkbox" checked><span>Auto-scroll</span></label>
-                <button id="console-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
+                <label class="console-toggle-pill"><input id="console-autoscroll" type="checkbox" checked><span>Auto-scroll</span></label>
+                <button id="console-download" class="btn btn-secondary btn-sm console-act-btn" type="button"><span class="btn-icon" data-icon="download"></span><span>Log</span></button>
+                <button id="console-clear" class="btn btn-danger-soft btn-sm console-act-btn" type="button"><span class="btn-icon" data-icon="trash"></span><span>Clear</span></button>
               </div>
             </div>
             <div id="console-output" class="console-output" tabindex="0" aria-label="Server console output"></div>
@@ -301,7 +369,10 @@
               <div id="console-autocomplete" class="console-autocomplete hidden" role="listbox" aria-label="Command suggestions"></div>
               <form id="console-form" class="console-input-row" autocomplete="off">
                 <span class="console-prompt">›</span>
-                <input id="console-input" class="console-input" type="text" placeholder="Type a command… (Tab to autocomplete, ↑↓ history)" spellcheck="false" maxlength="1000" autocomplete="off">
+                <div class="console-input-stage">
+                  <div id="console-ghost" class="console-ghost" aria-hidden="true"></div>
+                  <input id="console-input" class="console-input" type="text" placeholder="Type a command… (Tab to complete, Enter to send)" aria-label="Server console command" role="combobox" aria-autocomplete="list" aria-controls="console-autocomplete" aria-expanded="false" spellcheck="false" maxlength="1000" autocomplete="off">
+                </div>
                 <button id="console-send" class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="send"></span><span>Send</span></button>
               </form>
             </div>
@@ -371,34 +442,77 @@
                 <option value="mod">Mods</option>
                 <option value="modpack">Modpacks</option>
               </select>
-              <select id="mod-category" class="select select-sm" aria-label="Category">
-                <option value="">All categories</option>
-                <option value="optimization">Optimization</option>
-                <option value="utility">Utility</option>
-                <option value="technology">Technology</option>
-                <option value="magic">Magic</option>
-                <option value="adventure">Adventure</option>
-                <option value="worldgen">Worldgen</option>
-                <option value="storage">Storage</option>
-                <option value="library">Library</option>
-                <option value="mobs">Mobs</option>
-                <option value="food">Food</option>
-                <option value="decoration">Decoration</option>
-                <option value="management">Management</option>
-              </select>
-              <select id="mod-sort" class="select select-sm">
+              <select id="mod-sort" class="select select-sm" aria-label="Sort by">
                 <option value="relevance">Relevance</option>
                 <option value="downloads">Downloads</option>
                 <option value="follows">Followers</option>
                 <option value="newest">Newest</option>
                 <option value="updated">Updated</option>
               </select>
-              <select id="mod-loader" class="select select-sm"></select>
+              <select id="mod-loader" class="select select-sm" aria-label="Mod loader"></select>
               <select id="mod-mc" class="select select-sm select-mc" aria-label="Minecraft version"></select>
               <button class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="search"></span><span>Search</span></button>
             </form>
+            <div id="mod-filters-panel" class="mod-filters-panel glass" role="region" aria-label="Modrinth filters">
+              <div class="mod-filters-head">
+                <div class="mod-filters-title-wrap">
+                  <strong>Categories</strong>
+                  <span id="mod-filters-count" class="badge badge-info hidden">0</span>
+                </div>
+                <div class="mod-filters-head-actions">
+                  <button id="mod-adv-toggle" class="btn btn-ghost btn-sm" type="button" aria-expanded="false">Advanced filters ▾</button>
+                  <button id="mod-filters-clear" class="btn btn-ghost btn-sm" type="button">Reset all</button>
+                </div>
+              </div>
+              <div id="mod-category-checks" class="mod-category-checks"></div>
+              <div id="mod-adv-panel" class="mod-adv-panel hidden">
+                <label class="mod-adv-field">
+                  <span>Server side</span>
+                  <select id="mod-server-side" class="select select-sm">
+                    <option value="compatible">Server compatible (default)</option>
+                    <option value="required">Server required only</option>
+                    <option value="all">All (incl. client-only)</option>
+                  </select>
+                </label>
+                <label class="mod-adv-field">
+                  <span>Environment</span>
+                  <select id="mod-environment" class="select select-sm">
+                    <option value="">Any environment</option>
+                    <option value="server_only">Server only (no client mod)</option>
+                    <option value="both">Client &amp; Server</option>
+                  </select>
+                </label>
+                <label class="mod-adv-field">
+                  <span>Min downloads</span>
+                  <select id="mod-min-downloads" class="select select-sm">
+                    <option value="0">Any</option>
+                    <option value="1000">1,000+</option>
+                    <option value="10000">10,000+</option>
+                    <option value="100000">100,000+</option>
+                    <option value="1000000">1,000,000+</option>
+                  </select>
+                </label>
+                <label class="mod-adv-field">
+                  <span>License</span>
+                  <select id="mod-license" class="select select-sm">
+                    <option value="">Any license</option>
+                    <option value="MIT">MIT</option>
+                    <option value="LGPL-3.0-only">LGPL-3.0</option>
+                    <option value="GPL-3.0-only">GPL-3.0</option>
+                    <option value="Apache-2.0">Apache-2.0</option>
+                    <option value="MPL-2.0">MPL-2.0</option>
+                    <option value="ARR">All Rights Reserved</option>
+                  </select>
+                </label>
+                <label class="mod-cat-chip mod-adv-check">
+                  <input id="mod-open-source" type="checkbox">
+                  <span>Open source only</span>
+                </label>
+              </div>
+              <div id="mod-active-chips" class="mod-active-chips hidden"></div>
+            </div>
             <div class="results-head">
-              <div id="mod-results-info" class="results-info">Always filtered for server compatibility.</div>
+              <div id="mod-results-info" class="results-info">Showing server-compatible mods by default.</div>
               <div class="pager">
                 <button id="mod-prev" class="btn btn-ghost btn-sm" type="button" disabled>Prev</button>
                 <span id="mod-page-info" class="page-info">—</span>
@@ -406,6 +520,9 @@
               </div>
             </div>
             <div id="mod-results" class="mod-grid"></div>
+            <div id="mod-load-more-wrap" class="mod-load-more-wrap hidden">
+              <button id="mod-load-more" class="btn btn-secondary btn-sm" type="button">Load more</button>
+            </div>
             <div id="mod-results-empty" class="empty-state hidden">
               <span class="empty-icon" data-icon="search"></span>
               <h3>No mods found</h3>
@@ -423,6 +540,7 @@
             <div id="mods-installed-empty" class="empty-state hidden">
               <span class="empty-icon" data-icon="mods"></span>
               <h3>No mods installed</h3>
+              <p>Browse Modrinth to install server-compatible mods or modpacks.</p>
               <button class="btn btn-primary btn-sm" type="button" id="mods-empty-browse-btn">Browse Modrinth</button>
             </div>
           </div>
@@ -438,7 +556,7 @@
               </div>
               <input id="files-filter" class="input input-sm" type="search" placeholder="Filter…" spellcheck="false">
               <div id="files-tree" class="files-tree"></div>
-              <div class="files-policy">Whitelisted config files only · No arbitrary uploads</div>
+              <div class="files-policy">Config &amp; log files only</div>
             </aside>
             <div class="files-editor-col">
               <div class="files-toolbar">
@@ -561,7 +679,7 @@
                   <input id="import-file" class="input import-file" type="file" accept=".tar.gz,.tgz,.zip,.gz,application/gzip,application/zip" required>
                   <label class="check-inline"><input id="import-replace" type="checkbox"><span>Replace existing files</span></label>
                   <div class="inline-actions">
-                    <button id="import-submit" class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="download"></span><span>Upload &amp; import</span></button>
+                    <button id="import-submit" class="btn btn-primary btn-sm" type="submit"><span class="btn-icon" data-icon="upload"></span><span>Upload &amp; import</span></button>
                     <span id="import-progress" class="inline-hint"></span>
                   </div>
                 </form>
@@ -574,6 +692,11 @@
                 </div>
               </div>
             </div>
+          </div>
+
+          <div id="backups-storage-rules" class="card glass" style="margin-top:16px">
+            <div class="card-head"><div><h3>Storage &amp; backup rules</h3><p>Quotas, retention and scheduled backups for this server</p></div></div>
+            <form id="storage-settings-form" class="storage-form" autocomplete="off"></form>
           </div>
         </section>
 
@@ -602,7 +725,7 @@
           <div class="section-toolbar">
             <div class="subtabs" role="tablist">
               <button class="subtab active" type="button" data-settings-tab="server">Server</button>
-              <button class="subtab" type="button" data-settings-tab="storage">Storage &amp; Backups</button>
+              <button class="subtab" type="button" data-settings-tab="schedules">Schedules</button>
               <button class="subtab" type="button" data-settings-tab="addons">Addons &amp; Info</button>
             </div>
           </div>
@@ -632,9 +755,12 @@
             </div>
           </div>
 
-          <div id="settings-pane-storage" class="card glass hidden">
-            <div class="card-head"><div><h3>Storage &amp; backup rules</h3><p>Quotas, retention and scheduled backups for this server</p></div></div>
-            <form id="storage-settings-form" class="storage-form" autocomplete="off"></form>
+          <div id="settings-pane-schedules" class="card glass hidden">
+            <div class="card-head">
+              <div><h3>Scheduled tasks &amp; restarts</h3><p>Daily or interval restarts with wait-until-empty guard, plus automated console commands</p></div>
+              <button id="sched-add-btn" class="btn btn-primary btn-sm" type="button"><span class="btn-icon" data-icon="plus"></span><span>New task</span></button>
+            </div>
+            <div id="sched-list" class="stack-sm"></div>
           </div>
 
           <div id="settings-pane-addons" class="stack hidden">
@@ -643,7 +769,7 @@
               <div id="settings-addons-list" class="info-list"></div>
             </div>
             <div class="card glass">
-              <div class="card-head"><div><h3>Panel info</h3><p>Version and data isolation</p></div></div>
+              <div class="card-head"><div><h3>Panel info</h3><p>Version details</p></div></div>
               <div id="settings-panel-info" class="info-list"></div>
             </div>
           </div>
@@ -652,6 +778,12 @@
     </div>
   </div>
 
+  <div id="floating-save-bar" class="floating-save-bar hidden" role="status" aria-live="polite">
+    <span class="floating-save-dot"></span>
+    <span id="floating-save-text">Unsaved changes</span>
+    <button id="floating-discard-btn" class="btn btn-ghost btn-sm" type="button">Discard</button>
+    <button id="floating-save-btn" class="btn btn-primary btn-sm" type="button"><span class="btn-icon" data-icon="check"></span><span>Save</span></button>
+  </div>
   <div id="toasts" class="toasts" aria-live="polite"></div>
   <div id="modal-root"></div>
   <script src="/mc-advancements.js" defer></script>

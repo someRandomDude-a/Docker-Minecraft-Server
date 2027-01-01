@@ -19,6 +19,7 @@ const crypto = require('crypto');
 const { once } = require('events');
 const { httpError, ensureDir, readJson, writeJson } = require('./util');
 const { BLOCK, buildHeader, extractTarGz } = require('./backups');
+const restic = require('./restic');
 
 const MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024 - 1;
 const EXCLUDED_NAMES = new Set(['.DS_Store', 'session.lock']);
@@ -170,110 +171,60 @@ async function createSnapshot(serverDir, dataDir, options = {}) {
   const dir = snapshotDir(dataDir);
   await ensureDir(dir);
   const paths = snapshotPaths(dataDir, id);
-  const part = `${paths.archive}.part`;
 
-  log('Collecting server software files for snapshot…');
+  log('Collecting server software files for deduplicated snapshot…');
   const { items, roots, modCount, pluginCount } = await walkSoftwareEntries(serverDir, dataDir, log);
-  if (!items.length) throw httpError(400, 'No server software files found to snapshot yet');
+  if (!roots.length && !items.length) throw httpError(400, 'No server software files found to snapshot yet');
 
-  const maxArchiveBytes = Number(options.maxArchiveBytes) > 0 ? Number(options.maxArchiveBytes) : 0;
-  let outputBytes = 0;
-  let aborted = false;
-  const out = fs.createWriteStream(part, { mode: 0o600 });
-  const counter = new (require('stream').Transform)({
-    transform(chunk, _enc, cb) {
-      outputBytes += chunk.length;
-      if (maxArchiveBytes && outputBytes > maxArchiveBytes) {
-        aborted = true;
-        return cb(httpError(400, 'Snapshot exceeds the configured storage quota'));
-      }
-      cb(null, chunk);
-    },
+  const backupTargets = [...roots];
+  for (const name of PANEL_META_FILES) {
+    const p = path.join(dataDir, name);
+    try {
+      const st = await fsp.stat(p);
+      if (st.isFile()) backupTargets.push(path.join('.panel', name));
+    } catch { /* optional */ }
+  }
+  if (!backupTargets.length) throw httpError(400, 'No server software files found to snapshot yet');
+
+  const tags = ['snapshot', `id:${id}`];
+  if (options.auto) tags.push('auto');
+  if (options.loader) tags.push(`loader:${String(options.loader).slice(0, 24)}`);
+  if (options.mcVersion) tags.push(`mc:${String(options.mcVersion).slice(0, 24)}`);
+
+  const r = await restic.backupPaths(dataDir, {
+    rootDir: serverDir,
+    paths: backupTargets,
+    tags,
+    excludes: ['**/.DS_Store', '**/session.lock', '**/*.tmp', '**/*.tmp-*'],
+    log,
   });
-  const gzip = zlib.createGzip({ level: 4 });
-  counter.pipe(gzip).pipe(out);
 
-  const write = async (buf) => {
-    if (aborted) throw httpError(400, 'Snapshot exceeds the configured storage quota');
-    if (!gzip.write(buf)) await once(gzip, 'drain');
+  const meta = {
+    id,
+    type: 'snapshot',
+    engine: 'restic',
+    resticId: r.resticId,
+    shortId: r.shortId,
+    createdAt: new Date().toISOString(),
+    sizeBytes: r.dataAdded,
+    originalBytes: r.totalBytesProcessed,
+    fileCount: r.totalFilesProcessed,
+    filesNew: r.filesNew,
+    filesChanged: r.filesChanged,
+    filesUnmodified: r.filesUnmodified,
+    modCount,
+    pluginCount,
+    roots,
+    label: typeof options.label === 'string' ? options.label.slice(0, 120) : '',
+    auto: Boolean(options.auto),
+    mcVersion: options.mcVersion || null,
+    loader: options.loader || null,
+    loaderVersion: options.loaderVersion || null,
+    build: options.build || null,
+    linkedBackupId: options.linkedBackupId || null,
   };
-
-  let fileCount = 0;
-  let totalSourceBytes = 0;
-  try {
-    for (const item of items) {
-      if (item.type === 'dir') {
-        await write(buildHeader(item.tarRel + '/', 'dir', 0, item.mtime));
-        continue;
-      }
-      await write(buildHeader(item.tarRel, 'file', item.size, item.mtime));
-      const full = path.join(item.baseDir, item.rel);
-      const rs = fs.createReadStream(full);
-      let written = 0;
-      try {
-        for await (const chunk of rs) {
-          if (written >= item.size) break;
-          const allowed = Math.min(chunk.length, item.size - written);
-          written += allowed;
-          await write(allowed === chunk.length ? chunk : chunk.subarray(0, allowed));
-        }
-      } finally {
-        rs.destroy();
-      }
-      if (written < item.size) {
-        const zeros = Buffer.alloc(Math.min(item.size - written, 1024 * 1024));
-        let left = item.size - written;
-        while (left > 0) {
-          const n = Math.min(left, zeros.length);
-          await write(zeros.subarray(0, n));
-          left -= n;
-        }
-      }
-      const padding = (BLOCK - (item.size % BLOCK)) % BLOCK;
-      if (padding) await write(Buffer.alloc(padding));
-      fileCount++;
-      totalSourceBytes += item.size;
-    }
-    await write(Buffer.alloc(BLOCK * 2));
-    gzip.end();
-    await Promise.race([
-      once(out, 'finish'),
-      new Promise((_, reject) => out.once('error', reject)),
-    ]);
-  } catch (err) {
-    try { gzip.destroy(); } catch { /* ignore */ }
-    try { out.destroy(); } catch { /* ignore */ }
-    await fsp.rm(part, { force: true }).catch(() => {});
-    throw err;
-  }
-
-  try {
-    const stat = await fsp.stat(part);
-    await fsp.rename(part, paths.archive);
-    const meta = {
-      id,
-      type: 'snapshot',
-      createdAt: new Date().toISOString(),
-      sizeBytes: stat.size,
-      originalBytes: totalSourceBytes,
-      fileCount,
-      modCount,
-      pluginCount,
-      roots,
-      label: typeof options.label === 'string' ? options.label.slice(0, 120) : '',
-      auto: Boolean(options.auto),
-      mcVersion: options.mcVersion || null,
-      loader: options.loader || null,
-      loaderVersion: options.loaderVersion || null,
-      build: options.build || null,
-      linkedBackupId: options.linkedBackupId || null,
-    };
-    await writeJson(paths.meta, meta, 0o600);
-    return meta;
-  } catch (err) {
-    await fsp.rm(part, { force: true }).catch(() => {});
-    throw err;
-  }
+  await writeJson(paths.meta, meta, 0o600);
+  return meta;
 }
 
 async function listSnapshots(dataDir) {
@@ -284,21 +235,56 @@ async function listSnapshots(dataDir) {
   } catch {
     return [];
   }
+  const seen = new Set();
   const out = [];
   for (const name of names) {
-    if (!name.endsWith('.tar.gz')) continue;
-    const id = name.slice(0, -'.tar.gz'.length);
-    if (!/^snap-[A-Za-z0-9_-]{6,80}$/.test(id)) continue;
+    let id = null;
+    let isMetaOnly = false;
+    if (name.endsWith('.tar.gz')) id = name.slice(0, -'.tar.gz'.length);
+    else if (name.endsWith('.json')) {
+      id = name.slice(0, -'.json'.length);
+      isMetaOnly = true;
+    } else continue;
+    if (!/^snap-[A-Za-z0-9_-]{6,80}$/.test(id) || seen.has(id)) continue;
+
+    const meta = await readJson(path.join(dir, `${id}.json`), null).catch(() => null);
+    if (isMetaOnly) {
+      if (!meta || meta.engine !== 'restic' || !meta.resticId) continue;
+      seen.add(id);
+      out.push({
+        id,
+        type: 'snapshot',
+        engine: 'restic',
+        resticId: meta.resticId,
+        shortId: meta.shortId || meta.resticId.slice(0, 8),
+        createdAt: meta.createdAt || new Date().toISOString(),
+        sizeBytes: Number(meta.sizeBytes) || 0,
+        originalBytes: Number(meta.originalBytes) || 0,
+        fileCount: Number(meta.fileCount) || 0,
+        modCount: Number(meta.modCount) || 0,
+        pluginCount: Number(meta.pluginCount) || 0,
+        roots: Array.isArray(meta.roots) ? meta.roots : [],
+        label: meta.label || '',
+        auto: Boolean(meta.auto),
+        mcVersion: meta.mcVersion || null,
+        loader: meta.loader || null,
+        loaderVersion: meta.loaderVersion || null,
+        build: meta.build || null,
+        linkedBackupId: meta.linkedBackupId || null,
+      });
+      continue;
+    }
     let stat;
     try {
       stat = await fsp.stat(path.join(dir, name));
     } catch {
       continue;
     }
-    const meta = await readJson(path.join(dir, `${id}.json`), null).catch(() => null);
+    seen.add(id);
     out.push({
       id,
       type: 'snapshot',
+      engine: 'legacy',
       createdAt: (meta && meta.createdAt) || stat.mtime.toISOString(),
       sizeBytes: stat.size,
       originalBytes: (meta && meta.originalBytes) || 0,
@@ -321,34 +307,23 @@ async function listSnapshots(dataDir) {
 
 async function getSnapshot(dataDir, idRaw) {
   const id = validateSnapshotId(idRaw);
-  const paths = snapshotPaths(dataDir, id);
-  let stat;
-  try {
-    stat = await fsp.stat(paths.archive);
-  } catch {
-    throw httpError(404, 'Snapshot not found');
-  }
   const list = await listSnapshots(dataDir);
-  return list.find((s) => s.id === id) || {
-    id,
-    type: 'snapshot',
-    createdAt: stat.mtime.toISOString(),
-    sizeBytes: stat.size,
-    label: '',
-    auto: false,
-  };
+  const found = list.find((s) => s.id === id);
+  if (found) return found;
+  throw httpError(404, 'Snapshot not found');
 }
 
-async function deleteSnapshot(dataDir, idRaw) {
+async function deleteSnapshot(dataDir, idRaw, options = {}) {
   const id = validateSnapshotId(idRaw);
   const paths = snapshotPaths(dataDir, id);
+  const meta = await readJson(paths.meta, null).catch(() => null);
   let existed = false;
-  try {
-    await fsp.access(paths.archive);
+  if (meta && meta.engine === 'restic' && meta.resticId) {
     existed = true;
-  } catch {
-    /* missing */
+    await restic.forgetSnapshots(dataDir, [meta.resticId], { prune: options.prune !== false, log: options.log || (() => {}) });
   }
+  try { await fsp.access(paths.archive); existed = true; } catch { /* missing */ }
+  try { await fsp.access(paths.meta); existed = true; } catch { /* missing */ }
   await fsp.rm(paths.archive, { force: true }).catch(() => {});
   await fsp.rm(paths.meta, { force: true }).catch(() => {});
   if (!existed) throw httpError(404, 'Snapshot not found');
@@ -357,10 +332,7 @@ async function deleteSnapshot(dataDir, idRaw) {
 
 /**
  * Restore a software snapshot into serverDir.
- * - Replaces ONLY the server software layer (JARs, libraries, mods, plugins,
- *   configs, launch metadata). Worlds, player lists and secrets are untouched.
- * - Removes stale managed software roots before placing snapshot entries so
- *   switching back from e.g. Forge -> Fabric leaves no conflicting JARs/mods.
+ * Supports both restic deduplicated snapshots and legacy `.tar.gz` archives.
  */
 async function applySnapshot(serverDir, dataDir, idRaw, options = {}) {
   const log = options.log || (() => {});
@@ -375,11 +347,16 @@ async function applySnapshot(serverDir, dataDir, idRaw, options = {}) {
   const metaNew = [];
 
   try {
-    log(`Extracting snapshot ${meta.id}…`);
-    await extractTarGz(snapshotPaths(dataDir, meta.id).archive, tmpRoot, {
-      log,
-      maxTotalBytes: Number(options.maxTotalBytes) > 0 ? Number(options.maxTotalBytes) : 50 * 1024 * 1024 * 1024,
-    });
+    if (meta.engine === 'restic' && meta.resticId) {
+      log(`Restoring snapshot ${meta.id} from restic…`);
+      await restic.restoreSnapshot(dataDir, meta.resticId, tmpRoot, { log });
+    } else {
+      log(`Extracting legacy snapshot ${meta.id}…`);
+      await extractTarGz(snapshotPaths(dataDir, meta.id).archive, tmpRoot, {
+        log,
+        maxTotalBytes: Number(options.maxTotalBytes) > 0 ? Number(options.maxTotalBytes) : 50 * 1024 * 1024 * 1024,
+      });
+    }
 
     const extractedEntries = await fsp.readdir(tmpRoot, { withFileTypes: true });
     const newRoots = extractedEntries.map((e) => e.name).filter((n) => n !== '_mcpanel' && n !== '.panel');
@@ -403,13 +380,15 @@ async function applySnapshot(serverDir, dataDir, idRaw, options = {}) {
       movedNew.push(name);
     }
 
-    // Restore launch / mod manifest metadata safely.
-    const metaStage = path.join(tmpRoot, '_mcpanel');
+    // Restore launch / mod manifest metadata safely (supports both _mcpanel & .panel layouts).
+    const metaStageLegacy = path.join(tmpRoot, '_mcpanel');
+    const metaStageRestic = path.join(tmpRoot, '.panel');
     const metaRollback = path.join(rollbackDir, '_mcpanel');
     await ensureDir(metaRollback);
     for (const name of PANEL_META_FILES) {
       const target = path.join(dataDir, name);
-      const src = path.join(metaStage, name);
+      let src = path.join(metaStageRestic, name);
+      try { await fsp.lstat(src); } catch { src = path.join(metaStageLegacy, name); }
       let hasOld = false;
       try {
         await fsp.lstat(target);
@@ -443,6 +422,58 @@ async function applySnapshot(serverDir, dataDir, idRaw, options = {}) {
   }
 }
 
+async function migrateLegacySnapshots(dataDir, { log = () => {} } = {}) {
+  const list = await listSnapshots(dataDir);
+  const legacy = list.filter((s) => s.engine === 'legacy');
+  const migrated = [];
+  for (const snap of legacy) {
+    const paths = snapshotPaths(dataDir, snap.id);
+    const tmpRoot = path.join(dataDir, 'tmp', `migrate-snap-${crypto.randomBytes(5).toString('hex')}`);
+    await ensureDir(tmpRoot);
+    try {
+      log(`Migrating legacy snapshot ${snap.id} into restic…`);
+      await extractTarGz(paths.archive, tmpRoot, { log, maxTotalBytes: 50 * 1024 * 1024 * 1024 });
+      const entries = (await fsp.readdir(tmpRoot)).filter((n) => n !== '_mcpanel');
+      const targets = [...entries];
+      const legacyMeta = path.join(tmpRoot, '_mcpanel');
+      try {
+        await fsp.lstat(legacyMeta);
+        const dstPanel = path.join(tmpRoot, '.panel');
+        await ensureDir(dstPanel);
+        for (const fn of PANEL_META_FILES) {
+          try { await fsp.rename(path.join(legacyMeta, fn), path.join(dstPanel, fn)); targets.push(path.join('.panel', fn)); } catch { /* optional */ }
+        }
+      } catch { /* no _mcpanel */ }
+      if (!targets.length) continue;
+      const tags = ['snapshot', `id:${snap.id}`, 'migrated'];
+      if (snap.auto) tags.push('auto');
+      if (snap.loader) tags.push(`loader:${String(snap.loader).slice(0, 24)}`);
+      if (snap.mcVersion) tags.push(`mc:${String(snap.mcVersion).slice(0, 24)}`);
+      const r = await restic.backupPaths(dataDir, {
+        rootDir: tmpRoot,
+        paths: targets,
+        tags,
+        timeIso: snap.createdAt,
+        log,
+      });
+      await writeJson(paths.meta, {
+        ...snap,
+        engine: 'restic',
+        resticId: r.resticId,
+        shortId: r.shortId,
+        sizeBytes: r.dataAdded,
+        originalBytes: r.totalBytesProcessed || snap.originalBytes || snap.sizeBytes,
+        fileCount: r.totalFilesProcessed || snap.fileCount,
+      }, 0o600);
+      await fsp.rm(paths.archive, { force: true }).catch(() => {});
+      migrated.push(snap.id);
+    } finally {
+      await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  return migrated;
+}
+
 async function clearModsDir(serverDir, log = () => {}) {
   const modsDir = path.join(serverDir, 'mods');
   let removed = 0;
@@ -473,6 +504,8 @@ module.exports = {
   getSnapshot,
   deleteSnapshot,
   applySnapshot,
+  migrateLegacySnapshots,
   clearModsDir,
   SOFTWARE_DIRS,
+  PANEL_META_FILES,
 };

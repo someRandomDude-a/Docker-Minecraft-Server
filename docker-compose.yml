@@ -31,6 +31,8 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: 90s
+    security_opt:
+      - no-new-privileges:true
     # Keep container stdout/stderr logs bounded on disk.
     logging:
       driver: json-file
@@ -43,12 +45,13 @@ services:
           memory: 6G
         limits:
           memory: 8G
+          pids: 512
 
   docker-socket-proxy:
     # Off-the-shelf socket proxy. Only the API sections required by Obsidian
     # Panel's playit pairing are enabled; every other section stays disabled.
     # Any Docker API proxy that exposes the permissions listed in README works.
-    image: tecnativa/docker-socket-proxy:latest
+    image: tecnativa/docker-socket-proxy@sha256:db498882be4d6725fecebfe4654e69738ace919c783702d7116dd650aeeda57a
     container_name: ${PANEL_PAIR_ID:-minecraft-server}-docker-socket-proxy
     environment:
       # Required by the panel (see README permission table).
